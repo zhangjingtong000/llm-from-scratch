@@ -1,0 +1,49 @@
+# ================================================================ 大文件
+# 模型权重：单个 418 MB – 1.25 GB，合计约 24.7 GB
+# 这些是可重新生成的产物，不进版本控制
+experiments/checkpoints/
+
+# 分布式实验的运行时临时目录（脚本会重建）
+experiments/_ddp_tmp/
+experiments/_tmp/
+
+# ================================================================ 语料
+# 可从 Common Crawl 重新下载与清洗，合计约 2.4 GB
+data/raw/
+data/cleaned/
+data/tokenized/
+
+# HuggingFace / datasets 缓存（约 0.8 GB）
+.cache/
+
+# ================================================================ Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ================================================================ 环境
+.venv/
+venv/
+env/
+
+# ================================================================ 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+
+# ================================================================ 保留说明
+# 以下**故意保留**在版本控制中：
+#   experiments/**/*.json    实验记录（约 2 MB，是项目的核心证据）
+#   experiments/tokenizers/  训练好的词表（3.9 MB）
+#   experiments/logs/        原始运行日志（0.5 MB）
+#   reports/                 全部报告
+#   src/ scripts/ tests/     代码本体
