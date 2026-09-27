@@ -46,10 +46,10 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **246 个** |
+| 实验记录 | **249 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 60 份 |
+| 报告文档 | 61 份 |
 | 图表 | 16 张 |
 | 代码 | 191 个文件，**52,986 行** |
 
@@ -65,7 +65,7 @@ python scripts/verify_reproducibility.py
 | `posttrain` | 16 |
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
-| `tokenize` | 8 |
+| `tokenize` | 9 |
 | `dedup` | 7 |
 | `scaling` | 7 |
 | `posttrain-sft` | 6 |
@@ -79,9 +79,9 @@ python scripts/verify_reproducibility.py
 | `silent-failure` | 4 |
 | `agent` | 3 |
 | `posttrain-dpo` | 3 |
+| `bpb` | 3 |
 | `acceptance` | 2 |
 | `parallel` | 2 |
-| `bpb` | 1 |
 | `engineering` | 1 |
 
 ## 核心发现
@@ -153,12 +153,13 @@ python scripts/verify_reproducibility.py
 
 改用 bpb（分母是 UTF-8 原始字节数，与分词无关）：
 
-| 指标 | 数值 |
-| --- | --- |
-| **bpb** | **1.4484** |
-| ppl | 32.79 |
-| nats/token | 3.4903 |
-| bytes/token | 3.4765 |
+| 模型 | 词表 | bpb | ppl | bytes/token |
+| --- | ---: | ---: | ---: | ---: |
+| 0.1b | 32,000.0 | **1.5542** | 39.48 | 3.4122 |
+| vb8k | 8,000.0 | **2.3652** | 101.95 | 2.8207 |
+| vb16k | 16,000.0 | **2.3536** | 164.44 | 3.1278 |
+| vb32k | 32,000.0 | **2.3251** | 244.50 | 3.4122 |
+| vb50k | 50,000.0 | **2.3014** | 296.27 | 3.5678 |
 
 一个被实验推翻的假设：bpb 对**分词粒度**并不不变（8k 与 32k 粒度下相差 39.1%）。正确表述是「跨**模型**可比」，前提是每个 checkpoint 配自己的 tokenizer——错配会造成 bpb 虚高 39.1%、ppl 虚高 69.5%，且不报任何错。
 
