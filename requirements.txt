@@ -1,0 +1,39 @@
+# ================================================================ 项目直接依赖
+#
+# 本文件只列出源码中**真正 import** 的包，便于快速重建环境。
+# 完整环境快照（527 个包，含全部传递依赖）见 `requirements-lock.txt`。
+#
+# 安装顺序有讲究——**torch 必须先装**。
+# 否则 `triton-windows` 的依赖声明会尝试拉取官方 `triton`
+# （Windows 上无发行版）或降级 torch，导致环境不可用。
+# 详见 `reports/环境配置.md`。
+
+# ---------------------------------------------------------------- 核心
+torch==2.6.0+cu124
+numpy==2.2.6
+# Python 标准库 re 不支持 \p{L} 等 Unicode 属性转义，
+# 而 GPT-2 预分词正则需要它们（见 reports/环境配置.md「已踩过的坑」）
+regex==2026.5.9
+
+# ---------------------------------------------------------------- Triton kernel
+# 官方 triton 在 Windows 上**没有**发行版（pip install triton 报
+# No matching distribution found）。必须使用第三方维护的 triton-windows，
+# 且必须加 --no-deps：
+#
+#     pip install "triton-windows==3.2.0.post21" --no-deps
+#
+# 版本选择理由：torch 2.6.0 对应 triton 3.2.x。
+# 装更新的 3.8.x 会与 torch.compile 的内部 API 不兼容。
+triton-windows==3.2.0.post21; sys_platform == "win32"
+
+# ---------------------------------------------------------------- 数据获取（可选）
+# 仅 src/data/fetch.py 用到；语料已在 data/ 下，重跑管线才需要
+datasets==5.0.1
+requests==2.32.5
+
+# ---------------------------------------------------------------- 可视化
+# scripts/plot_*.py 与 analyze_scaling.py 生成 reports/figures/
+matplotlib==3.10.8
+
+# ---------------------------------------------------------------- 测试
+pytest==9.0.2

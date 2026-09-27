@@ -229,6 +229,24 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     model = Transformer(mcfg).to(device)
 
     # ---- 从 checkpoint 继续训练
+    #
+    # ## 完整续训需要恢复四样东西
+    #
+    #   1. 模型权重
+    #   2. 优化器状态（Adam 的一阶/二阶动量）
+    #   3. RNG 状态（torch / cuda / numpy）
+    #   4. 已见 token 数与起始 step
+    #
+    # 初版只恢复第 1 项——训练会“看起来在继续”，
+    # 但优化器动量从零开始、数据采样序列分叉，实际轨迹已经改变。
+    # 这类缺陷不报错，只会让「续训得到的模型」不可复现。
+    #
+    # 因此这里分两步：先加载模型权重（必须在优化器构造之前，
+    # 因为优化器要绑定到最终的参数张量），
+    # 待优化器构造后再恢复其余状态。
+    _resume_state: dict = {}
+    start_step = 0
+    tokens_seen_init = 0
     if cfg.resume_from:
         resume_path = Path(cfg.resume_from)
         if not resume_path.exists():
@@ -242,9 +260,16 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
                     if k in model_state and model_state[k].shape == v.shape}
         missing = [k for k in model_state if k not in filtered]
         model.load_state_dict(filtered, strict=False)
+        _resume_state = ckpt
+        # checkpoint 的 step 记录的是「**已完成**的步号」，续训应从下一步开始。
+        # 若直接把它当作起点，会重复执行同一位置的优化步骤——
+        # 而 loss 曲线依然平滑，不报任何错。这又是一处不产生异常的偏差。
+        done_step = int(ckpt.get("step", 0))
+        start_step = done_step + 1
+        tokens_seen_init = int(ckpt.get("tokens_seen", 0))
         if verbose:
             print(f"[续训] 已加载 {resume_path.name} "
-                  f"(step {ckpt.get('step', '?')})")
+                  f"(已完成 step {done_step}，从 {start_step} 继续)")
             print(f"       匹配 {len(filtered)}/{len(model_state)} 个张量"
                   + (f"，缺少 {len(missing)} 个" if missing else ""))
 
@@ -306,6 +331,31 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     # ---- 优化器
     optimizer = configure_optimizer(model, cfg)
 
+    # ---- 续训：恢复优化器状态与 RNG
+    if _resume_state:
+        opt_state = _resume_state.get("optimizer_state")
+        if opt_state:
+            try:
+                optimizer.load_state_dict(opt_state)
+                if verbose:
+                    print(f"[续训] 已恢复优化器状态"
+                          f"（{len(opt_state.get('state', {}))} 个参数状态）")
+            except (ValueError, KeyError) as exc:
+                if verbose:
+                    print(f"[续训] ⚠ 优化器状态无法恢复（{exc}）——"
+                          f"动量将从零开始，轨迹与原始训练不一致")
+        elif verbose:
+            print("[续训] ⚠ checkpoint 不含优化器状态——"
+                  "动量将从零开始，轨迹与原始训练不一致")
+
+        rng_missing = restore_rng_state(_resume_state.get("rng_state", {}), rng)
+        if verbose:
+            if rng_missing:
+                print(f"[续训] ⚠ 缺少 RNG 状态 {rng_missing}——"
+                      f"数据采样序列将与原始训练分叉")
+            else:
+                print("[续训] 已恢复 RNG（torch/cuda/numpy），采样序列一致")
+
     # ---- torch.compile（可选，首次编译较慢）
     if cfg.compile_model:
         if verbose:
@@ -332,12 +382,16 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     eval_history: list[dict] = []
 
     t0 = time.perf_counter()
-    tokens_seen = 0
+    tokens_seen = tokens_seen_init
     best_eval = float("inf")
     running_loss = 0.0
     loss_count = 0
 
-    for step in range(cfg.max_steps):
+    if start_step and verbose:
+        print(f"\n[续训] 从 step {start_step} 继续到 {cfg.max_steps}"
+              f"（累计已见 {tokens_seen:,} token）")
+
+    for step in range(start_step, cfg.max_steps):
         lr = get_lr(step, cfg)
         for g in optimizer.param_groups:
             g["lr"] = lr
@@ -405,7 +459,8 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         # ---- 保存
         if cfg.save_interval and step > 0 and step % cfg.save_interval == 0:
             if cfg.out_dir:
-                save_checkpoint(model, optimizer, step, cfg, f"step{step}")
+                save_checkpoint(model, optimizer, step, cfg, f"step{step}",
+                                rng=rng, tokens_seen=tokens_seen)
 
     elapsed = time.perf_counter() - t0
 
@@ -431,8 +486,13 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         # `TrainConfig.model` 存的是 ModelConfig 的 dict。
         torch.save({
             "step": cfg.max_steps,
+            "tokens_seen": tokens_seen,
             "model_state": model.state_dict(),
+            # 最终模型面向下游加载，不保留优化器状态（体积减半）。
+            # 因此它是**不可续训**的——要续训请用带 step 后缀的中间 checkpoint。
             "optimizer_state": {},
+            "rng_state": capture_rng_state(rng),
+            "resumable": False,
             "config": {
                 "model": cfg.model,
                 "stage": "pretrain_final",
@@ -479,10 +539,67 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     return result
 
 
+def capture_rng_state(rng) -> dict:
+    """抓取全部随机源的状态。
+
+    ## 为什么必须与权重一起保存
+
+    续训若只恢复模型权重，**优化器动量、学习率位置、数据采样顺序**
+    全部从零开始——训练会「看起来在继续」，实际轨迹已经分叉。
+    这类偏差不抛异常，只会让「续训得到的结果」不可复现。
+
+    本项目的数据集采用**随机块采样**（而非顺序遍历），
+    因此不需要记录数据加载位置——只要 RNG 状态一致，
+    采样序列就一致。这是「随机采样」相对「顺序遍历」的一个额外好处。
+    """
+    state: dict = {"torch": torch.get_rng_state()}
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    if rng is not None:
+        state["numpy"] = rng.bit_generator.state
+    return state
+
+
+def restore_rng_state(state: dict, rng) -> list[str]:
+    """恢复随机源状态。
+
+    Returns:
+        未能恢复的随机源名称列表（非空即意味着采样序列会分叉）。
+    """
+    missing: list[str] = []
+    if "torch" in state:
+        torch.set_rng_state(state["torch"])
+    else:
+        missing.append("torch")
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+    elif "cuda" not in state:
+        missing.append("cuda")
+    if "numpy" in state and rng is not None:
+        rng.bit_generator.state = state["numpy"]
+    elif "numpy" not in state:
+        missing.append("numpy")
+    return missing
+
+
 def save_checkpoint(
-    model: nn.Module, optimizer, step: int, cfg: TrainConfig, tag: str
+    model: nn.Module, optimizer, step: int, cfg: TrainConfig, tag: str,
+    rng=None, tokens_seen: int = 0,
 ) -> Path:
-    """保存 checkpoint。"""
+    """保存 checkpoint（含**完整的可恢复状态**）。
+
+    保存内容：
+
+      - ``model_state`` / ``optimizer_state``
+      - ``step`` / ``tokens_seen``
+      - **RNG 状态**（torch / cuda / numpy）
+      - ``config``
+
+    早期版本的 checkpoint 只有 model_state + optimizer_state，
+    无法真正续训——优化器动量与采样顺序都会重置。
+    新增的 ``rng_state`` 与 ``tokens_seen`` 字段对旧文件是向后兼容的
+    （读不到就走「状态不完整」的分支并显式告警）。
+    """
     out_dir = Path(cfg.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{cfg.run_name}_{tag}.pt"
@@ -491,9 +608,12 @@ def save_checkpoint(
     m = model._orig_mod if hasattr(model, "_orig_mod") else model
     torch.save({
         "step": step,
+        "tokens_seen": tokens_seen,
         "model_state": m.state_dict(),
         "optimizer_state": optimizer.state_dict(),
+        "rng_state": capture_rng_state(rng),
         "config": asdict(cfg),
+        "resumable": True,
     }, path)
     return path
 
@@ -522,11 +642,30 @@ def main() -> int:
                     help="从 checkpoint 继续训练（只恢复模型权重）")
     ap.add_argument("--dry-run", action="store_true",
                     help="只跑 20 步，用于验证配置与显存")
+    ap.add_argument("--config", default="",
+                    help="JSON 配置文件（命令行显式传入的参数优先于它）")
     args = ap.parse_args()
 
-    from model.transformer import CONFIG_PRESETS
+    # ---- 配置文件：用它的值填补未在命令行显式给出的参数
+    cfg_file: dict = {}
+    if args.config:
+        from config import load_config, validate_pretrain_config
 
-    mcfg = CONFIG_PRESETS[args.preset](vocab_size=args.vocab_size)
+        cfg_file = load_config(args.config)
+        problems = validate_pretrain_config(cfg_file)
+        if problems:
+            print("[配置校验] 发现语义问题：")
+            for p in problems:
+                print(f"  - {p}")
+            raise SystemExit("拒绝启动：请先修正上述配置")
+
+    from model.transformer import CONFIG_PRESETS, ModelConfig
+
+    if cfg_file.get("model"):
+        # 配置文件里给了完整模型定义 -> 直接采用，不套预设
+        mcfg = ModelConfig(**cfg_file["model"])
+    else:
+        mcfg = CONFIG_PRESETS[args.preset](vocab_size=args.vocab_size)
     mcfg.max_seq_len = max(args.seq_len, mcfg.max_seq_len)
 
     cfg = TrainConfig(

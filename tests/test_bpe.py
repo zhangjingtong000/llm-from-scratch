@@ -77,12 +77,25 @@ def test_compression_scaling() -> None:
     print(f"  [PASS] 压缩率随词表单调不降 ({ratios[0]:.3f} -> {ratios[-1]:.3f})")
 
 
-def test_save_load(tmp_dir: Path) -> None:
-    """保存后加载，编码结果必须一致。"""
+def test_save_load(tmp_path: Path) -> None:
+    """保存后加载，编码结果必须一致。
+
+    ## 一个从未被执行过的测试
+
+    这个函数原本的参数名是 ``tmp_dir`` —— pytest 并不提供这个 fixture
+    （内置的是 ``tmp_path`` / ``tmpdir``）。因此它一直以
+    ``fixture 'tmp_dir' not found`` 报 ERROR，**从未真正运行过**。
+
+    它之所以长期没被发现，是因为项目此前靠手工逐个跑测试，
+    而 ``test_bpe.py`` 里打印 ``[PASS]`` 的前几个用例看起来都过了。
+
+    这正是引入 ``scripts/ci_local.py`` 的直接原因：
+    没有统一入口时，失败会被"顺序执行到一半就以为跑完了"掩盖。
+    """
     tok = BPETokenizer(special_tokens=SPECIAL)
     tok.train(CORPUS, vocab_size=450, verbose=False)
 
-    path = tmp_dir / "test_bpe.json"
+    path = tmp_path / "test_bpe.json"
     tok.save(path)
     tok2 = BPETokenizer.load(path)
 

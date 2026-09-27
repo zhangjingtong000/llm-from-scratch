@@ -733,9 +733,28 @@ class Transformer(nn.Module):
         max_new_tokens: int = 50,
         temperature: float = 1.0,
         top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float = 1.0,
         eos_id: int | None = None,
     ) -> torch.Tensor:
-        """自回归生成（使用 KV cache）。"""
+        """自回归生成（使用 KV cache）。
+
+        ## 采样策略
+
+        | 参数 | 作用 |
+        | --- | --- |
+        | ``temperature`` | 缩放 logits；<1 更确定，>1 更随机 |
+        | ``top_k`` | 截断到概率最高的 k 个 |
+        | ``top_p`` | 核采样：保留累积概率达到 p 的最小 token 集合 |
+        | ``repetition_penalty`` | 对已出现的 token 施加惩罚；1.0 表示不惩罚 |
+
+        **截断顺序很重要**：先 ``top_k``、再 ``top_p``、最后采样。
+        反过来做会让 ``top_k`` 把 ``top_p`` 已经排掉的长尾重新引入。
+        这个顺序错误不会报错，只会让采样分布与预期不符——
+        因此在此显式记录。
+
+        返回完整序列（prompt + 新生成部分），与调用前形状的第一维一致。
+        """
         self.eval()
         caches: list[tuple] | None = None
         offset = 0
@@ -746,14 +765,46 @@ class Transformer(nn.Module):
             else:
                 cur_ids = input_ids[:, -1:]
 
-            out = self.forward(cur_ids, kv_caches=caches, use_cache=True, offset=offset)
+            out = self.forward(cur_ids, kv_caches=caches, use_cache=True,
+                               offset=offset)
             caches = out["kv_caches"]
             offset = caches[0][0].shape[2] if caches else 0
 
-            logits = out["logits"][:, -1, :] / max(temperature, 1e-6)
-            if top_k is not None:
-                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-                logits[logits < v[:, [-1]]] = float("-inf")
+            # clone：下面要做原地改写，不能污染 forward 的返回值
+            logits = out["logits"][:, -1, :].float().clone()
+
+            # ---- 重复惩罚
+            # 对已出现过的 token：正值除以惩罚、负值乘以惩罚
+            # （负 logit 乘以 penalty 会变得更负，方向一致）
+            if repetition_penalty and repetition_penalty != 1.0:
+                seen = torch.unique(input_ids)
+                sel = logits[:, seen]
+                logits[:, seen] = torch.where(
+                    sel > 0, sel / repetition_penalty, sel * repetition_penalty
+                )
+
+            logits = logits / max(temperature, 1e-6)
+
+            # ---- top_k
+            if top_k is not None and top_k > 0:
+                k = min(int(top_k), logits.size(-1))
+                v, _ = torch.topk(logits, k)
+                logits = logits.masked_fill(logits < v[:, [-1]], float("-inf"))
+
+            # ---- top_p（核采样）
+            if top_p is not None and 0.0 < float(top_p) < 1.0:
+                sorted_logits, sorted_idx = torch.sort(
+                    logits, descending=True, dim=-1
+                )
+                probs = F.softmax(sorted_logits, dim=-1)
+                cumulative = probs.cumsum(dim=-1)
+                # 去掉「拿掉它之后累积概率仍 >= top_p」的那些 token，
+                # 从而保留累积概率首次达到 top_p 的最小集合
+                remove = (cumulative - probs) > float(top_p)
+                sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+                logits = torch.full_like(logits, float("-inf")).scatter(
+                    1, sorted_idx, sorted_logits
+                )
 
             probs = F.softmax(logits, dim=-1)
             next_id = torch.multinomial(probs, num_samples=1)

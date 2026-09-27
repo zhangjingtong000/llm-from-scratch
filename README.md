@@ -9,6 +9,10 @@
 ## 快速开始
 
 ```bash
+# 0. 一条命令跑完全部自动检查（环境 / 配置 / 测试 / 一致性 / gate / 验收）
+python scripts/ci_local.py
+python scripts/ci_local.py --fast    # 跳过慢层
+
 # 1. 验证环境
 python tests/test_bpe.py
 python tests/test_clean.py
@@ -22,12 +26,19 @@ python src/experiment.py --report negative    # 负结果
 python src/experiment.py --report cost        # 成本账
 python src/experiment.py --report decisions   # 决策日志
 
-# 3. 重新生成图表
+# 3. 规模计数（唯一权威来源，报告一律引用它）
+python scripts/count_project_assets.py
+
+# 4. 静默失效：重建登记册 + 重跑注入实验
+python scripts/build_silent_failure_register.py
+python scripts/run_injection_experiment.py
+
+# 5. 重新生成图表
 python scripts/plot_capability_evolution.py
 python scripts/plot_capability_matrix.py
 python scripts/plot_arch_posttrain.py
 
-# 4. 验证可复现性（逐条执行文档中的命令）
+# 6. 验证可复现性（逐条执行文档中的命令）
 python scripts/verify_reproducibility.py
 ```
 
@@ -35,12 +46,12 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **232 个** |
+| 实验记录 | **246 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 50 份 |
+| 报告文档 | 60 份 |
 | 图表 | 16 张 |
-| 代码 | 171 个文件，**45,908 行** |
+| 代码 | 191 个文件，**52,986 行** |
 
 ## 模块与实验分布
 
@@ -54,6 +65,7 @@ python scripts/verify_reproducibility.py
 | `posttrain` | 16 |
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
+| `tokenize` | 8 |
 | `dedup` | 7 |
 | `scaling` | 7 |
 | `posttrain-sft` | 6 |
@@ -61,14 +73,16 @@ python scripts/verify_reproducibility.py
 | `pretrain` | 5 |
 | `findings-agent` | 4 |
 | `findings-posttrain` | 4 |
+| `pipeline` | 4 |
 | `pretrain-eval` | 4 |
 | `quality` | 4 |
+| `silent-failure` | 4 |
 | `agent` | 3 |
-| `pipeline` | 3 |
 | `posttrain-dpo` | 3 |
 | `acceptance` | 2 |
 | `parallel` | 2 |
-| `tokenize` | 1 |
+| `bpb` | 1 |
+| `engineering` | 1 |
 
 ## 核心发现
 
@@ -108,19 +122,47 @@ python scripts/verify_reproducibility.py
 | 计时方法（kernel） | 交叉点 seq=128 | **seq=1024** |
 | 基准路径（kernel） | GQA 加速 9.87× | **0.37×** |
 
-### 4. 9 个指标失效案例（最重要）
+### 4. 静默失效：登记册 + 注入实验（最重要）
 
-| 类型 | 案例 |
+**静默失效** = 形式合法、不抛异常、**指标反而更好看**的错误。
+本项目共登记 23 例，全部在修复前处于「未检出」或「归因错误」。
+
+| 项 | 数值 |
 | --- | --- |
-| 指标对策略不敏感 | 保留率衡量 Unicode 规范化（区分度 0） |
-| 单一指标掩盖真相 | 验证损失 0.0006（纯记忆） |
-| 指标与目标错配 | judge 准确率 100% 但精确率 0% |
-| 样本量不足 | 同一 checkpoint 两次测量差 5.5% |
-| 指标与现象耦合 | 相关系数 +0.997 |
-| **宽松判定高估 5×** | **包含匹配 5.21% vs 精确 1.04%** |
-| 短期测量不可外推 | dry-run 高估 1.8× |
+| 登记案例（静默失效） | **23** |
+| 注入实验规模 | **10** 个注入 × 16 次 gate 检查 |
+| 检出率 / 假警报率 | **100%** / **0%** |
 
-详见 `reports/度量陷阱系统分析.md`。
+几条代表性案例（完整表见登记册）：
+
+| 症状 | 量化后果 |
+| --- | --- |
+| SFT 目标未右移一位 | loss 降到 1e-6，但模型完全不能生成 |
+| judge 恒不报完成 | accuracy 100%，而 precision 的分母为 0 |
+| 宽松 verifier | 包含匹配把 sort 从 0% 虚高到 67% |
+| Scaling law 设计矩阵秩亏 | 返回不可辨识的点估计，**R² 反而更好看** |
+| 评估集来源被训练集包含 | 7.10% 逐字重复；13-gram 覆盖 93.67%，同分布基线仅 30.03% |
+
+**从十例清单到可测量的检测器**：把十个最严重的缺陷重新注入管线，用 17 条 gate 断言检查，**10/10 检出、0/16 假警报**，且每个 gate 都有非零判别力（用阴性对照验证过）。
+
+详见 `reports/静默失效登记册.md`、`reports/静默失效注入实验.md`。
+
+### 4b. bits-per-byte：唯一可跨 tokenizer 比较的指标
+
+词表大小（`vocab=32000`）此前只由**压缩率 + embedding 参数量**选定，从未验证输出侧。原因是 `nats/token` 与 `ppl` 都随词表大小系统性漂移，**跨 tokenizer 不可比**。
+
+改用 bpb（分母是 UTF-8 原始字节数，与分词无关）：
+
+| 指标 | 数值 |
+| --- | --- |
+| **bpb** | **1.4484** |
+| ppl | 32.79 |
+| nats/token | 3.4903 |
+| bytes/token | 3.4765 |
+
+一个被实验推翻的假设：bpb 对**分词粒度**并不不变（8k 与 32k 粒度下相差 39.1%）。正确表述是「跨**模型**可比」，前提是每个 checkpoint 配自己的 tokenizer——错配会造成 bpb 虚高 39.1%、ppl 虚高 69.5%，且不报任何错。
+
+详见 `reports/bpb指标与词表对照.md`。
 
 ### 5. 能力边界的量化
 
@@ -149,7 +191,7 @@ python scripts/verify_reproducibility.py
 
 **加权完成度 100.0%**（共 41 项检查）
 
-唯一待完成项：0.1B 完整训练（进行中）。
+全部验收项通过。`0.1B` 训练已完整跑完：4,961 步 / 81,281,024 tokens / 最终评估损失 3.6304 / 峰值显存 2,674 MB / 耗时 277.4 分钟。
 
 一键自查：
 
@@ -200,6 +242,13 @@ python scripts/acceptance_check.py
 
 - `reports/M8_AgentHarness报告.md`
 
+**静默失效方法**
+
+- `reports/静默失效登记册.md`
+- `reports/静默失效注入实验.md`
+- `reports/bpb指标与词表对照.md`
+- `reports/计数口径说明.md`
+
 **方法论**
 
 - `reports/经验教训总纲.md`
@@ -210,6 +259,7 @@ python scripts/acceptance_check.py
 - `reports/小模型能力边界完整量化.md`
 - `reports/正样本率非单调的机理.md`
 - `reports/多级verifier对照.md`
+- `reports/scaling_law_置信度补充.md`
 
 **工程规范**
 
@@ -217,6 +267,8 @@ python scripts/acceptance_check.py
 - `reports/性能优化记录.md`
 - `reports/验收标准.md`
 - `reports/环境配置.md`
+- `reports/并行性能实验报告.md`
+- `reports/Demo脚本与讲解稿.md`
 
 ## 环境
 
