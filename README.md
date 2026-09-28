@@ -46,12 +46,12 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **249 个** |
+| 实验记录 | **253 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 61 份 |
+| 报告文档 | 67 份 |
 | 图表 | 16 张 |
-| 代码 | 191 个文件，**52,986 行** |
+| 代码 | 195 个文件，**54,434 行** |
 
 ## 模块与实验分布
 
@@ -66,23 +66,23 @@ python scripts/verify_reproducibility.py
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
 | `tokenize` | 9 |
+| `scaling` | 8 |
 | `dedup` | 7 |
-| `scaling` | 7 |
 | `posttrain-sft` | 6 |
 | `kernel` | 5 |
 | `pretrain` | 5 |
+| `silent-failure` | 5 |
 | `findings-agent` | 4 |
 | `findings-posttrain` | 4 |
 | `pipeline` | 4 |
 | `pretrain-eval` | 4 |
 | `quality` | 4 |
-| `silent-failure` | 4 |
 | `agent` | 3 |
 | `posttrain-dpo` | 3 |
 | `bpb` | 3 |
+| `engineering` | 3 |
 | `acceptance` | 2 |
 | `parallel` | 2 |
-| `engineering` | 1 |
 
 ## 核心发现
 
@@ -129,7 +129,7 @@ python scripts/verify_reproducibility.py
 
 | 项 | 数值 |
 | --- | --- |
-| 登记案例（静默失效） | **23** |
+| 登记案例（静默失效） | **24** |
 | 注入实验规模 | **10** 个注入 × 16 次 gate 检查 |
 | 检出率 / 假警报率 | **100%** / **0%** |
 
@@ -249,6 +249,16 @@ python scripts/acceptance_check.py
 - `reports/静默失效注入实验.md`
 - `reports/bpb指标与词表对照.md`
 - `reports/计数口径说明.md`
+
+**缺口排查与论文素材**
+
+- `reports/缺口与风险清单.md`
+- `reports/文档覆盖排查.md`
+- `reports/论文素材_方法论与过程.md`
+- `reports/决策日志汇总.md`
+- `reports/实验记录总索引.md`
+- `reports/规模与能力.md`
+- `reports/收尾工作清单.md`
 
 **方法论**
 
