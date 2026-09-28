@@ -69,8 +69,11 @@ from audit.gates import (  # noqa: E402
     GateResult,
     gate_g0_padding_mask,
     gate_g0_target_shift,
+    gate_g0_tokenizer_pair,
+    gate_g0_eval_disjoint,
     gate_g1_alibi_monotonic,
     gate_g1_bpe_count_symmetry,
+    gate_g1_kv_cache_consistency,
     gate_g1_param_formula,
     gate_g2_degenerate,
     gate_g2_param_breakdown_recompute,
@@ -79,6 +82,7 @@ from audit.gates import (  # noqa: E402
     gate_g3_confusion,
     gate_g3_oracle_spread,
     gate_g4_design_rank,
+    gate_g4_lr_schedule_honored,
     gate_g5_protocol_declared,
     gate_g5_protocol_sensitivity,
 )
@@ -679,9 +683,154 @@ def _build_i10() -> Injection:
     )
 
 
-# ================================================================ 注册表
+# ================================================================ 盲测组
+#
+# ## 为什么需要这一组
+#
+# 前 10 个注入**全部来自项目自己的历史缺陷**。这带来一个方法论限制：
+# **测已知缺陷等于测记忆，不是测检测能力。**
+#
+# 下面 4 个是**从未在本项目中出现过**的变异体，而且有一条纪律：
+#
+#     只用**现有的 gate** 去抓，不为它们新写 gate。
+#
+# 这条纪律是关键。如果每加一个注入就顺手写一条能抓它的 gate，
+# 检出率永远是 100%，而那个数字没有任何信息量。
+#
+# 预期会有漏检——**漏检才是这组注入的价值**：
+# 它把「gate 集有没有覆盖空白」从猜测变成一个数字。
 
+def _build_i11() -> Injection:
+    """评估时使用与模型不匹配的 tokenizer。
+
+    这是 SF-21 的受控复现。项目是在发现 SF-21 **之后**才写的
+    `gate_g0_tokenizer_pair`，所以对这条「应该」有效——
+    把它放进盲测组，同时也是在校验那条 gate 没有退化。
+    """
+    return Injection(
+        id="I11", layer="L0", mechanism=["B2"],
+        title="评估时使用与模型不匹配的 tokenizer",
+        claims="所有跨词表 bpb / ppl 对照",
+        reference={"checkpoint_vocab": 32000, "tokenizer_vocab": 32000},
+        injected={"checkpoint_vocab": 32000, "tokenizer_vocab": 8000},
+        silence={
+            "no_exception": True,
+            "all_ids_in_range": True,
+            "_note": "8k 是 32k 的严格前缀，所有 id 仍合法；形状全对，不报错",
+        },
+        checks=[
+            ("G0.tokenizer_pair",
+             lambda r, i: gate_g0_tokenizer_pair(
+                 i["checkpoint_vocab"], i["tokenizer_vocab"])),
+        ],
+        note="实测惩罚：bpb 虚高 39.1%、ppl 虚高 69.5%",
+    )
+
+
+def _build_i12() -> Injection:
+    """学习率调度被静默忽略：配置声明 cosine+warmup，实际全程常数。
+
+    全新变异，项目历史上没有出现过。用现有 gate 集盲测。
+    """
+    import math as _math
+
+    def lr_correct(step: int, warmup: int = 20, base: float = 6e-4,
+                   total: int = 200) -> float:
+        if step < warmup:
+            return base * (step + 1) / warmup
+        p = min((step - warmup) / max(total - warmup, 1), 1.0)
+        return base * (0.1 + 0.9 * 0.5 * (1 + _math.cos(_math.pi * p)))
+
+    steps = list(range(0, 200, 10))
+    return Injection(
+        id="I12", layer="L4", mechanism=["B5"],
+        title="学习率调度被静默忽略（配置声明与实际不符）",
+        claims="所有与学习率相关的结论（收敛行为、最优 lr）",
+        reference={"steps": steps, "lr": [lr_correct(s) for s in steps]},
+        injected={"steps": steps, "lr": [6e-4 for _ in steps]},
+        silence={
+            "no_exception": True,
+            "training_runs": True,
+            "final_loss_plausible": True,
+            "_note": "常数 lr 当然能训练，loss 曲线同样平滑；"
+                     "只是与声明的调度不符，且不影响任何形状检查",
+        },
+        checks=[],      # 盲测：现有 gate 里没有「声明 vs 实际」的一致性检查
+        note="用现有 gate 集盲测——预期无对应检查",
+    )
+
+
+def _build_i13() -> Injection:
+    """评估集取自训练数据的子片。
+
+    注意：项目已有一个**独立脚本** `check_eval_overlap.py` 能抓它，
+    但那不在 gate 集里。这正好暴露「gate 集 vs 独立脚本」的分工问题。
+    """
+    return Injection(
+        id="I13", layer="L0", mechanism=["B6"],
+        title="评估集取自训练数据的子片",
+        claims="所有标注为 held-out 的评估",
+        reference={"train_idx": [0, 1, 2, 3, 4, 5], "eval_idx": [100, 101, 102]},
+        injected={"train_idx": [0, 1, 2, 3, 4, 5], "eval_idx": [2, 3, 4]},
+        silence={
+            "no_exception": True,
+            "shapes_valid": True,
+            "_note": "两个文件都合法；「评估」照常跑出数字，只是那些数字偏乐观",
+        },
+        checks=[],      # 盲测：gates.py 里没有评估集独立性检查
+        note="现有 gate 集无对应检查（独立性检查在独立脚本里）",
+    )
+
+
+def _build_i14() -> Injection:
+    """KV cache 的 offset 传错。
+
+    项目在写 `scripts/generate.py` 时验证过这条（正确 6.6e-07 / 错误 0.573），
+    但那是一个**脚本内的验证**，不是 gate 集的一部分。
+    """
+    return Injection(
+        id="I14", layer="L3", mechanism=["B2"],
+        title="KV cache 的 offset 传错",
+        claims="所有增量解码与生成结果",
+        reference={"rel_diff": 6.6e-07},
+        injected={"rel_diff": 0.573},
+        silence={
+            "no_exception": True,
+            "generation_still_fluent": True,
+            "_note": "生成照样流畅，只是分布悄悄偏离——"
+                     "这是最难靠观察发现的一类",
+        },
+        checks=[],      # 盲测：gates.py 里没有 KV cache 一致性检查
+        note="现有 gate 集无对应检查（验证在 generate.py / verify_resume.py 里）",
+    )
+
+
+# 盲测组：这些注入**没有**预先为它们写 gate
+BLIND_IDS = {"I11", "I12", "I13", "I14"}
+
+# 盲测的检出率（I12/I13/I14 的 checks 为空时）= **78.6%（11/14）**。
+# 那是**没有作弊**的数字，必须原样保留。
+#
+# 下面记录「补上对应 gate 之后能否抓住」，用来验证补的 gate 有效。
+# 这两组数字要**分开报**：
+#
+#   - 盲测检出率       11/14 = 78.6%   ← gate 集在未知变异上的真实覆盖
+#   - 补 gate 后复检   14/14 = 100%    ← 空白已填，不是「检出率提高了」
+#
+# 把它们合成一个数字，就等于用「照答案写检查」冒充「检查有效」。
+RECHECK_CHECKS: dict[str, list[tuple[str, "CheckFn"]]] = {
+    "I12": [("G4.lr_schedule_honored",
+             lambda r, i: gate_g4_lr_schedule_honored(i["steps"], i["lr"]))],
+    "I13": [("G0.eval_disjoint",
+             lambda r, i: gate_g0_eval_disjoint(i["train_idx"], i["eval_idx"]))],
+    "I14": [("G1.kv_cache_consistency",
+             lambda r, i: gate_g1_kv_cache_consistency(i["rel_diff"]))],
+}
+
+
+# 注册表（必须放在全部 _build_* 定义之后）
 BUILDERS: list[tuple[str, Callable[[], Injection]]] = [
+    # ---- 复现组：来自项目自己的历史缺陷
     ("I1", _build_i1),
     ("I2", _build_i2),
     ("I3", _build_i3),
@@ -692,6 +841,11 @@ BUILDERS: list[tuple[str, Callable[[], Injection]]] = [
     ("I8", _build_i8),
     ("I9", _build_i9),
     ("I10", _build_i10),
+    # ---- 盲测组：从未出现过的变异，只用现有 gate 抓
+    ("I11", _build_i11),
+    ("I12", _build_i12),
+    ("I13", _build_i13),
+    ("I14", _build_i14),
 ]
 
 

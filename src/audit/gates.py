@@ -647,3 +647,119 @@ def gate_g5_protocol_sensitivity(
         f"{method_a}={value_a:.4g} vs {method_b}={value_b:.4g}"
         f"（差 {ratio:.2f}×）——差异足以改变结论，却未声明测量协议",
     )
+
+
+# ================================================================ 盲测后补的 gate
+#
+# ## 这三条为什么是「补」出来的
+#
+# 上面的 gate 集是用项目**已发生**的失效构造的。为了检验它有没有覆盖空白，
+# 又加了一组**从未出现过**的变异体（I12 / I13 / I14），并立了一条纪律：
+#
+#     不为它们写 gate，只用**现有** gate 去抓。
+#
+# 结果：三条全部漏检，检出率从 100% 掉到 **78.6%（11/14）**。
+#
+# 下面三条就是补上这些空白的 gate。把它们单独标记出来，是因为
+# **「盲测发现空白 → 补 gate」这个过程本身**比一个 100% 的检出率更值得留下：
+# 前者说明检查集在被主动检验，后者只说明检查集是照着已知答案写的。
+
+def gate_g4_lr_schedule_honored(
+    steps: Sequence[int],
+    lrs: Sequence[float],
+    declared: str = "cosine + warmup",
+    warmup_frac: float = 0.1,
+) -> GateResult:
+    """配置声明了学习率调度，实际 lr 序列必须与之一致。
+
+    来自盲测注入 **I12**。这类失效的形态值得单独记住：
+
+    > **配置是对的，代码也是对的，只是代码没有读那个配置。**
+
+    形状检查、数值检查、参数量检查都不会响，因为**分开看两边都正常**。
+    只有把「声明」与「实际执行」放在一起比才能发现。
+    """
+    vals = [float(v) for v in lrs]
+    if len(vals) < 2:
+        return _fail("G4", "lr_schedule_honored", "lr 序列过短，不足以判断")
+
+    if len({round(v, 12) for v in vals}) <= 1:
+        return _fail(
+            "G4", "lr_schedule_honored",
+            f"lr 全程为常数 {vals[0]:.3e}——声明了「{declared}」但未被应用",
+        )
+
+    n_warm = max(1, int(len(vals) * warmup_frac))
+    if max(vals[:n_warm]) <= vals[0]:
+        return _fail(
+            "G4", "lr_schedule_honored",
+            f"前 {n_warm} 步未出现 warmup（lr 从 {vals[0]:.3e} 起没有上升）",
+        )
+
+    if vals[-1] >= max(vals) * 0.99:
+        return _fail(
+            "G4", "lr_schedule_honored",
+            f"末尾 lr {vals[-1]:.3e} 未衰减（峰值 {max(vals):.3e}）——"
+            f"声明了「{declared}」但衰减段缺失",
+        )
+
+    return _ok("G4", "lr_schedule_honored",
+               f"lr 由 {vals[0]:.3e} 经峰值 {max(vals):.3e} 衰减到 "
+               f"{vals[-1]:.3e}，与「{declared}」一致")
+
+
+def gate_g0_eval_disjoint(
+    train_ids: Sequence[int],
+    eval_ids: Sequence[int],
+) -> GateResult:
+    """评估集与训练集必须有零交集。
+
+    来自盲测注入 **I13**。而项目**真的发生过这件事**：
+    `test-cc-v1.jsonl` 的来源（raw 前 8,000 篇）被训练集的来源
+    （raw 前 60,000 篇）完全包含，7.10% 的文档逐字相同。
+
+    当时是靠一个**独立脚本** `check_eval_overlap.py` 发现的，
+    而它不在 gate 集里。这暴露了一个结构性问题：
+
+    > **检查散落在脚本里，就不会被当成 gate 集的一部分去维护，
+    > 也就不会有人问「还有哪一类没检查」。**
+
+    注意：本函数只做**索引级**判断。真实场景要按文档内容做
+    n-gram 或 hash 比对——见 `scripts/check_eval_overlap.py`。
+    """
+    a = {int(x) for x in train_ids}
+    b = {int(x) for x in eval_ids}
+    inter = a & b
+    if inter:
+        return _fail(
+            "G0", "eval_disjoint",
+            f"评估集与训练集有 {len(inter)} 个共同文档"
+            f"（前几个：{sorted(inter)[:5]}）——held-out 不成立",
+        )
+    return _ok("G0", "eval_disjoint",
+               f"训练 {len(a)} 篇 / 评估 {len(b)} 篇，交集为空")
+
+
+def gate_g1_kv_cache_consistency(
+    rel_diff: float,
+    tolerance: float = 1e-4,
+) -> GateResult:
+    """增量解码与完整前向的 logits 必须一致（相对容差）。
+
+    来自盲测注入 **I14**。验证此前只存在于 `scripts/generate.py` 与
+    `scripts/verify_resume.py` 里，不在 gate 集中。
+
+    **为什么用容差而不是逐位相等**：完整前向把 n 个 query 一起做矩阵乘，
+    增量解码只做 1 个，BLAS 的归约顺序不同，会带来 ~1e-7 相对量级的差异。
+    判据必须带容差，但容差必须有区分度——实测错误 offset 是 **0.573**，
+    比容差大三个数量级。
+    """
+    d = abs(float(rel_diff))
+    if d <= tolerance:
+        return _ok("G1", "kv_cache_consistency",
+                   f"增量解码 vs 完整前向相对偏差 {d:.3e} ≤ {tolerance:.0e}")
+    return _fail(
+        "G1", "kv_cache_consistency",
+        f"相对偏差 {d:.3e} 超出容差 {tolerance:.0e}——"
+        f"cache 的位置或写入有误（错误 offset 实测约 0.573）",
+    )
