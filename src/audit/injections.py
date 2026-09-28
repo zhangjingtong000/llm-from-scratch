@@ -81,6 +81,7 @@ from audit.gates import (  # noqa: E402
     gate_g2_trainable_ratio,
     gate_g3_confusion,
     gate_g3_oracle_spread,
+    gate_g3_perturbation_invariance,
     gate_g4_design_rank,
     gate_g4_lr_schedule_honored,
     gate_g5_protocol_declared,
@@ -803,6 +804,75 @@ def _build_i14() -> Injection:
         checks=[],      # 盲测：gates.py 里没有 KV cache 一致性检查
         note="现有 gate 集无对应检查（验证在 generate.py / verify_resume.py 里）",
     )
+
+
+# ================================================================ 判据稳健性回归
+#
+# ## 这一组不是「注入」，而是「对判据本身的回归测试」
+#
+# SF-27 与 SF-29 是同一族的失败：**判据的实现细节决定了结论的方向**，
+# 且失败的那一侧**不产生任何异常**。
+#
+# 它们的共同暴露方式是「扰动对照」——对输入做一次语义上
+# **应当翻转答案**的变换（例如交换两个选项的位置），
+# 若结论没变，说明判据测的是位置/流畅度而非内容。
+#
+# 下面的用例把这两个真实事故固定成可执行的断言。
+# 注意 SF-29 的教训：**扰动对照本身也会实现错**，
+# 因此这里显式传入期望方向，而不是让实现自己判断。
+PERTURBATION_CASES: list[dict] = [
+    {
+        "id": "P1",
+        "title": "SF-27：多选的位置交换未翻转 -> 判据测的是流畅度",
+        "before": 0.600,          # 交换前：原选项 A 被选中
+        "after": 0.600,           # 交换后：仍在原位置被选中（= 没翻转）
+        "invariance_expected": False,
+        "expect_gate_pass": False,   # gate 应当**失败**（捕获问题）
+        "note": "实测 40/40 都不翻转。那 60% 里不含能力成分。",
+    },
+    {
+        "id": "P2",
+        "title": "SF-29：判定逻辑恒等 -> 100% 假偏差",
+        "before": 1.000,          # 报告的位置偏差率
+        "after": 1.000,           # 修正后仍是 1.000（因为判定恒为假）
+        "invariance_expected": False,
+        "expect_gate_pass": False,
+        "note": "修正判定逻辑后两者都是 0%——结论完全反转。",
+    },
+    {
+        "id": "P3",
+        "title": "对照组：正确的扰动对照应当在翻转时通过",
+        "before": 0.600,
+        "after": 0.130,           # 交换后确实翻转了
+        "invariance_expected": False,
+        "expect_gate_pass": True,
+        "note": "这是「判据健康」的样子，用于确认 gate 不误报。",
+    },
+    {
+        "id": "P4",
+        "title": "对照组：同义改写不该改变结论",
+        "before": 0.700,
+        "after": 0.704,
+        "invariance_expected": True,
+        "expect_gate_pass": True,
+        "note": "语义保持的变换，结论应当稳定。",
+    },
+]
+
+
+def run_perturbation_cases() -> list[dict]:
+    """跑判据稳健性回归，返回每条的结果。"""
+    out = []
+    for c in PERTURBATION_CASES:
+        r = gate_g3_perturbation_invariance(
+            before=c["before"], after=c["after"],
+            invariance_expected=c["invariance_expected"],
+            label=c["title"],
+        )
+        out.append({**c, "gate_passed": r.passed,
+                    "detail": r.detail,
+                    "as_expected": r.passed == c["expect_gate_pass"]})
+    return out
 
 
 # 盲测组：这些注入**没有**预先为它们写 gate

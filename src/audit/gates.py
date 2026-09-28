@@ -93,7 +93,7 @@ GATE_DESCRIPTIONS: dict[str, str] = {
     "G0": "契约层：shape/dtype/device + 语义契约（错位、掩码、配对）",
     "G1": "不变量层：性质测试（计数守恒、单调性、参数量公式）",
     "G2": "审计层：覆盖率、可训练参数清单、派生量重算、退化检测",
-    "G3": "判据层：全混淆矩阵、分母检查、三层 oracle 差值",
+    "G3": "判据层：全混淆矩阵、分母检查、三层 oracle 差值、扰动稳健性",
     "G4": "统计层：设计矩阵秩与条件数、等价检验（TOST）",
     "G5": "协议层：计时协议声明 + 协议敏感性分析",
     "G6": "元层：注入测试，量化 G0–G5 的检出率",
@@ -518,6 +518,79 @@ def gate_g3_oracle_spread(
         "G3", "oracle_spread",
         f"三层判据差值 {spread:.4f} 超过容差 {tolerance}："
         + "，".join(f"{k}={v:.4f}" for k, v in vals.items()),
+    )
+
+
+def gate_g3_perturbation_invariance(
+    before: float,
+    after: float,
+    invariance_expected: bool,
+    label: str = "扰动对照",
+    tolerance: float = 0.05,
+) -> GateResult:
+    """判据的扰动稳健性：语义保持的变换不应改变结论。
+
+    ## 这条 gate 是从什么教训里提炼的
+
+    项目反复撞上同一个模式：
+
+    | 案例 | 判据声称测什么 | 实际测什么 | 症状 |
+    | --- | --- | --- | --- |
+    | SF-11 | 格式遵循能力 | 关键词是否出现 | sort 从 0% 虚高到 **67%** |
+    | SF-27 | 多项选择的常识 | 哪句话更常见（流畅度） | 60% 高于随机基线 |
+    | SF-29 | 模型是否跟随位置 | **恒等判定** | 100% 假偏差，修正后 **0%** |
+
+    **共同点**：指标**方向看起来正常或更好**，因此极难被怀疑。
+
+    而三者都有一个**同样的暴露方式**：
+    **对输入做一次「语义上不该改变答案」的变换，看结论是否改变。**
+
+    ## 两种用法，含义相反
+
+    | `invariance_expected` | 扰动语义 | 期望 | 失败意味着 |
+    | --- | --- | --- | --- |
+    | `True`  | 不该改变答案 | `|Δ| <= tol` | 判据对**无关表面特征**敏感 |
+    | `False` | **应当**翻转答案 | `|Δ| > tol` | 判据测的是**位置/流畅度**而非内容 |
+
+    **SF-27 与 SF-29 都属于第二种用法**——而它们恰好是最危险的，
+    因为「没变」这一侧的失败**不会产生任何异常**。
+
+    ## 一个必须注意的递归陷阱
+
+    **SF-29 的教训是：扰动对照本身也会实现错。**
+    那个「翻转判定」写成 `if pick2_orig != pick`，
+    而 `pick2_orig = 1 - pick2` 把下标映射回去，使条件**恒为假**。
+
+    因此本 gate 要求调用者**显式传入期望方向**，
+    而不是让实现自己判断——至少「期望」是被写下来的，
+    而不是藏在一个可能写错的比较里。
+    """
+    d = abs(float(after) - float(before))
+
+    if invariance_expected:
+        if d <= tolerance:
+            return _ok("G3", "perturbation_invariance",
+                       f"{label}：扰动前后 {before:.4f} → {after:.4f}"
+                       f"（Δ={d:.4f} ≤ {tolerance}），语义保持的变换"
+                       f"确实没改变结论")
+        return _fail(
+            "G3", "perturbation_invariance",
+            f"{label}：扰动前后 {before:.4f} → {after:.4f}（Δ={d:.4f}）——"
+            f"**语义上不该改变答案的变换改变了结论**，"
+            f"说明判据对无关表面特征敏感",
+        )
+
+    if d > tolerance:
+        return _ok("G3", "perturbation_invariance",
+                   f"{label}：扰动前后 {before:.4f} → {after:.4f}"
+                   f"（Δ={d:.4f} > {tolerance}），结论确实随语义翻转——"
+                   f"判据在测内容而非位置/流畅度")
+    return _fail(
+        "G3", "perturbation_invariance",
+        f"{label}：扰动前后 {before:.4f} → {after:.4f}（Δ={d:.4f}）——"
+        f"**语义上应当翻转答案的变换没有改变结论**，"
+        f"说明判据测的是位置或表面流畅度，而不是内容。"
+        f"（SF-27 与 SF-29 都是这一侧失败）",
     )
 
 
