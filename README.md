@@ -46,12 +46,12 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **283 个** |
+| 实验记录 | **284 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 72 份 |
+| 报告文档 | 73 份 |
 | 图表 | 16 张 |
-| 代码 | 223 个文件，**63,644 行** |
+| 代码 | 225 个文件，**64,480 行** |
 
 ## 模块与实验分布
 
@@ -59,7 +59,7 @@ python scripts/verify_reproducibility.py
 | --- | --- |
 | `contamination` | 36 |
 | `architecture` | 32 |
-| `findings` | 31 |
+| `findings` | 32 |
 | `memory-sweep` | 24 |
 | `clean` | 17 |
 | `posttrain` | 16 |
