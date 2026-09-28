@@ -46,32 +46,33 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **253 个** |
+| 实验记录 | **272 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 67 份 |
+| 报告文档 | 69 份 |
 | 图表 | 16 张 |
-| 代码 | 195 个文件，**54,434 行** |
+| 代码 | 219 个文件，**62,643 行** |
 
 ## 模块与实验分布
 
 | 模块 | 实验数 |
 | --- | --- |
 | `contamination` | 36 |
-| `architecture` | 27 |
-| `findings` | 27 |
+| `findings` | 31 |
+| `architecture` | 28 |
 | `memory-sweep` | 24 |
 | `clean` | 17 |
 | `posttrain` | 16 |
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
+| `silent-failure` | 12 |
 | `tokenize` | 9 |
 | `scaling` | 8 |
 | `dedup` | 7 |
+| `kernel` | 7 |
+| `pretrain` | 7 |
 | `posttrain-sft` | 6 |
-| `kernel` | 5 |
-| `pretrain` | 5 |
-| `silent-failure` | 5 |
+| `engineering` | 6 |
 | `findings-agent` | 4 |
 | `findings-posttrain` | 4 |
 | `pipeline` | 4 |
@@ -80,7 +81,6 @@ python scripts/verify_reproducibility.py
 | `agent` | 3 |
 | `posttrain-dpo` | 3 |
 | `bpb` | 3 |
-| `engineering` | 3 |
 | `acceptance` | 2 |
 | `parallel` | 2 |
 
@@ -129,7 +129,7 @@ python scripts/verify_reproducibility.py
 
 | 项 | 数值 |
 | --- | --- |
-| 登记案例（静默失效） | **24** |
+| 登记案例（静默失效） | **30** |
 | 注入实验规模 | **10** 个注入 × 16 次 gate 检查 |
 | 检出率 / 假警报率 | **100%** / **0%** |
 
@@ -258,6 +258,7 @@ python scripts/acceptance_check.py
 - `reports/决策日志汇总.md`
 - `reports/实验记录总索引.md`
 - `reports/规模与能力.md`
+- `reports/夜间工作记录_0929.md`
 - `reports/收尾工作清单.md`
 
 **方法论**
