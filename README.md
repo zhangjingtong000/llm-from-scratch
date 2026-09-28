@@ -46,31 +46,31 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **272 个** |
+| 实验记录 | **283 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 69 份 |
+| 报告文档 | 72 份 |
 | 图表 | 16 张 |
-| 代码 | 219 个文件，**62,643 行** |
+| 代码 | 223 个文件，**63,644 行** |
 
 ## 模块与实验分布
 
 | 模块 | 实验数 |
 | --- | --- |
 | `contamination` | 36 |
+| `architecture` | 32 |
 | `findings` | 31 |
-| `architecture` | 28 |
 | `memory-sweep` | 24 |
 | `clean` | 17 |
 | `posttrain` | 16 |
+| `silent-failure` | 14 |
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
-| `silent-failure` | 12 |
+| `pretrain` | 12 |
 | `tokenize` | 9 |
 | `scaling` | 8 |
 | `dedup` | 7 |
 | `kernel` | 7 |
-| `pretrain` | 7 |
 | `posttrain-sft` | 6 |
 | `engineering` | 6 |
 | `findings-agent` | 4 |
@@ -129,7 +129,7 @@ python scripts/verify_reproducibility.py
 
 | 项 | 数值 |
 | --- | --- |
-| 登记案例（静默失效） | **30** |
+| 登记案例（静默失效） | **31** |
 | 注入实验规模 | **10** 个注入 × 16 次 gate 检查 |
 | 检出率 / 假警报率 | **100%** / **0%** |
 
@@ -258,7 +258,10 @@ python scripts/acceptance_check.py
 - `reports/决策日志汇总.md`
 - `reports/实验记录总索引.md`
 - `reports/规模与能力.md`
+- `reports/连续指标与一次混淆暴露.md`
+- `reports/三条通用检查规则.md`
 - `reports/夜间工作记录_0929.md`
+- `reports/夜间工作总结_0929.md`
 - `reports/收尾工作清单.md`
 
 **方法论**
