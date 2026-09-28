@@ -1,4 +1,4 @@
-"""项目统一命令行入口。
+﻿"""项目统一命令行入口。
 
 ## 为什么需要它
 
@@ -76,13 +76,20 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
 
     # ---- 验证与审计
     "gates": ("跑静默失效注入实验（量化检出率）", []),
-    "audit": ("跑本地 CI 七层", []),
+    "audit": ("跑本地 CI 八层", []),
     "acceptance": ("跑验收自查", []),
-    "verify": ("跑关键不变量验证（resume / HF 对齐 / 评估集独立性）", []),
+    "verify": ("跑关键不变量验证（resume / HF 对齐 / 数值 / 评估集）", []),
+    "server-check": ("推理服务的自动化验收（启动→探活→并发→校验→关停）", []),
+    "passk": ("pass@k 评测：区分「不会」与「采样不到」", []),
+
+    # ---- 互操作
+    "export": ("导出为 HuggingFace 格式（safetensors + config.json）", []),
+    "serve": ("启动最小推理服务（HTTP，带健康检查与延迟统计）", []),
 
     # ---- 实验库
     "records": ("查看实验库（summary / negative / decisions / cost）", []),
     "index": ("重建实验记录索引与可追溯性报告", []),
+    "completeness": ("审计实验记录的超参完整性（能否重跑）", []),
 }
 
 
@@ -302,6 +309,26 @@ def cmd_records(rest: list[str]) -> int:
     return _run_script("src/experiment.py", rest)
 
 
+def cmd_server_check(rest: list[str]) -> int:
+    return _run_script("scripts/verify_server.py", rest)
+
+
+def cmd_passk(rest: list[str]) -> int:
+    return _run_script("scripts/run_pass_at_k.py", rest)
+
+
+def cmd_export(rest: list[str]) -> int:
+    return _run_script("scripts/export_hf.py", rest)
+
+
+def cmd_serve(rest: list[str]) -> int:
+    return _module_main("src.serve", rest)
+
+
+def cmd_completeness(rest: list[str]) -> int:
+    return _run_script("scripts/audit_record_completeness.py", rest)
+
+
 def cmd_index(rest: list[str]) -> int:
     rc = _run_script("scripts/build_experiment_index.py", rest)
     rc |= _run_script("scripts/build_decision_log.py", [])
@@ -326,6 +353,11 @@ HANDLERS = {
     "verify": cmd_verify,
     "records": cmd_records,
     "index": cmd_index,
+    "completeness": cmd_completeness,
+    "passk": cmd_passk,
+    "server-check": cmd_server_check,
+    "export": cmd_export,
+    "serve": cmd_serve,
 }
 
 
@@ -357,8 +389,10 @@ def print_catalog() -> None:
         ("数据", ["fetch", "clean", "tokenize"]),
         ("模型", ["train", "generate", "evaluate"]),
         ("后训练", ["sft", "dpo", "rlvr", "grpo"]),
-        ("验证与审计", ["gates", "audit", "acceptance", "verify"]),
-        ("实验库", ["records", "index"]),
+        ("验证与审计", ["gates", "audit", "acceptance", "verify",
+                      "passk", "server-check"]),
+        ("互操作", ["export", "serve"]),
+        ("实验库", ["records", "index", "completeness"]),
     ]
     for title, keys in groups:
         print(f"\n[{title}]")
