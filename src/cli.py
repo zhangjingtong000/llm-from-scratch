@@ -90,6 +90,7 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "records": ("查看实验库（summary / negative / decisions / cost）", []),
     "index": ("重建实验记录索引与可追溯性报告", []),
     "completeness": ("审计实验记录的超参完整性（能否重跑）", []),
+    "results": ("浏览与对比 experiments/ 下的原始结果文件", []),
 }
 
 
@@ -325,6 +326,10 @@ def cmd_serve(rest: list[str]) -> int:
     return _module_main("src.serve", rest)
 
 
+def cmd_results(rest: list[str]) -> int:
+    return _run_script("scripts/explore_results.py", rest)
+
+
 def cmd_completeness(rest: list[str]) -> int:
     return _run_script("scripts/audit_record_completeness.py", rest)
 
@@ -354,6 +359,7 @@ HANDLERS = {
     "records": cmd_records,
     "index": cmd_index,
     "completeness": cmd_completeness,
+    "results": cmd_results,
     "passk": cmd_passk,
     "server-check": cmd_server_check,
     "export": cmd_export,
@@ -392,7 +398,7 @@ def print_catalog() -> None:
         ("验证与审计", ["gates", "audit", "acceptance", "verify",
                       "passk", "server-check"]),
         ("互操作", ["export", "serve"]),
-        ("实验库", ["records", "index", "completeness"]),
+        ("实验库", ["records", "index", "completeness", "results"]),
     ]
     for title, keys in groups:
         print(f"\n[{title}]")
