@@ -317,6 +317,56 @@ def gate_g1_param_formula(
     )
 
 
+def gate_g1_variant_distinct(
+    variant_params: dict[str, int],
+    label: str = "消融变体",
+) -> GateResult:
+    """不变量：消融变体的参数量必须**互不相同**。
+
+    对应 **SF-31**（GQA 的派生规则 `max(1, n_heads // 4)` 在
+    **n_heads < 8** 时等于 1，与 MQA 的 `n_kv_heads=1` 完全相同）。
+
+    ## 为什么这是一个「不变量」而不是「检查」
+
+    消融实验的前提是**变体之间真的不同**。若两个变体的参数量逐位相同，
+    那么它们**必然**给出相同的 loss——这不是"发现了两者无差异"，
+    而是**实验根本没做**。
+
+    实测：`architecture` 模块的 `attn-gqa` 与 `attn-mqa`
+    参数量均为 **3,868,928**、loss 均为 **1.1317**，
+    而那份「GQA 与 MQA 无影响」的结论**测的根本不是 GQA**。
+
+    ## 与 SF-07 的关系
+
+    SF-07 是「派生字段不随源更新」（更新**没发生**）；
+    这里是「更新发生了，但结果与另一个变体**撞车**」。
+    两者同族——都因变体没真正区分开而产出假结论，
+    但机制不同，所以需要**不同的检查**。
+    """
+    if len(variant_params) < 2:
+        return _ok("G1", "variant_distinct",
+                   f"{label}：只有 {len(variant_params)} 个变体，无需区分")
+
+    seen: dict[int, list[str]] = {}
+    for name, n in variant_params.items():
+        seen.setdefault(int(n), []).append(name)
+
+    dupes = {n: names for n, names in seen.items() if len(names) > 1}
+    if dupes:
+        detail = "；".join(
+            f"{n:,} 参数被 {names} 共用" for n, names in dupes.items())
+        return _fail(
+            "G1", "variant_distinct",
+            f"{label}：**有变体的参数量完全相同**——{detail}。"
+            f"这意味着它们必然给出相同结果，"
+            f"所谓「无差异」是**实验没做**，不是发现",
+        )
+    return _ok("G1", "variant_distinct",
+               f"{label}：{len(variant_params)} 个变体的参数量互不相同"
+               f"（{min(variant_params.values()):,} – "
+               f"{max(variant_params.values()):,}）")
+
+
 # ================================================================ G2 审计层
 
 def gate_g2_trainable_ratio(
