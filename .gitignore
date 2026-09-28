@@ -47,3 +47,16 @@ desktop.ini
 #   experiments/logs/        原始运行日志（0.5 MB）
 #   reports/                 全部报告
 #   src/ scripts/ tests/     代码本体
+
+# ============================================================ 派生产物
+#
+# exports/ 是「从 checkpoint 导出」的派生产物，可以随时用
+# scripts/export_hf.py 重新生成。其中的 model.safetensors
+# 在 0.1B 上就有 219 MB，不该进版本库。
+#
+# 教训记录：这批文件曾被误提交（commit c9f711b，+38 万行），
+# 因为导出目录是新创建的、当时还没被忽略。
+# 凡是「新目录 + 大文件」的组合，都要先想一下是否该忽略。
+exports/
+experiments/_ci_*.json
+experiments/_*_smoke*.json
