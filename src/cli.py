@@ -56,6 +56,7 @@ from paths import (  # noqa: E402
 COMMANDS: dict[str, tuple[str, list[str]]] = {
     # ---- 项目体检
     "info": ("项目体检：环境 / 数据 / 模型 / 实验记录", []),
+    "health": ("项目健康检查（不阻断式体检，串起 6 个检查）", []),
     "assets": ("规模计数（报告数字的唯一权威来源）", []),
 
     # ---- 数据
@@ -241,6 +242,10 @@ def cmd_info(rest: list[str]) -> int:
     print("下一步：`python -m src.cli --help` 查看全部子命令")
     print("=" * 78)
     return 0
+
+
+def cmd_health(rest: list[str]) -> int:
+    return _run_script("scripts/health_check.py", rest)
 
 
 def cmd_assets(rest: list[str]) -> int:
@@ -438,6 +443,7 @@ def cmd_index(rest: list[str]) -> int:
 
 HANDLERS = {
     "info": cmd_info,
+    "health": cmd_health,
     "assets": cmd_assets,
     "clean": cmd_clean,
     "tokenize": cmd_tokenize,
@@ -506,7 +512,7 @@ def print_catalog() -> None:
     print("项目命令行入口")
     print("=" * 78)
     groups: list[tuple[str, list[str]]] = [
-        ("项目体检", ["info", "assets"]),
+        ("项目体检", ["info", "health", "assets"]),
         ("数据", ["fetch", "clean", "tokenize", "pipeline-chunked"]),
         ("模型", ["train", "generate", "evaluate"]),
         ("后训练", ["sft", "dpo", "rlvr", "grpo"]),
