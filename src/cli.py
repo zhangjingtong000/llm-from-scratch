@@ -1,4 +1,4 @@
-﻿"""项目统一命令行入口。
+"""项目统一命令行入口。
 
 ## 为什么需要它
 
@@ -76,7 +76,7 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
 
     # ---- 验证与审计
     "gates": ("跑静默失效注入实验（量化检出率）", []),
-    "audit": ("跑本地 CI 八层", []),
+    "audit": ("跑本地 CI 九层", []),
     "acceptance": ("跑验收自查", []),
     "verify": ("跑关键不变量验证（resume / HF 对齐 / 数值 / 评估集）", []),
     "server-check": ("推理服务的自动化验收（启动→探活→并发→校验→关停）", []),
@@ -90,6 +90,24 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "records": ("查看实验库（summary / negative / decisions / cost）", []),
     "index": ("重建实验记录索引与可追溯性报告", []),
     "completeness": ("审计实验记录的超参完整性（能否重跑）", []),
+
+    # ---- 本轮新增的实验脚本（此前只有 7/23 被接入）
+    "chinchilla": ("Chinchilla 预算训练（指定规模与 token 预算）", []),
+    "ladder": ("预算阶梯：扫描 tokens/param", []),
+    "capacity": ("容量门槛：固定数据扫描参数量", []),
+    "attn-ablation": ("注意力变体消融（MHA/GQA/MQA，含 n_kv 梯度）", []),
+    "soup": ("checkpoint 平均（model soup）", []),
+    "seed-robust": ("多种子稳健性（注：项目已判该缺口关闭）", []),
+    "lambada": ("真 LAMBADA 外部基准（含 GPT-2 对照与 CI）", []),
+    "benchmark": ("外部形态 benchmark（内置类基准任务）", []),
+    "bench-kv": ("KV cache 性能基准（含测量协议声明）", []),
+    "bench-infer": ("推理路径优化基准（no_grad/inference_mode/compile）", []),
+    "verify-numerics": ("数值验证（bf16 误差上界 + 长上下文 KV）", []),
+    "eos-diag": ("EOS 行为诊断（teacher-forced vs 自回归）", []),
+    "gate-value": ("量化静默失效的守门人价值", []),
+    "pipeline-chunked": ("分块驱动数据管线（逐块落盘，支持续跑）", []),
+    "export-configs": ("从实验记录导出配置文件", []),
+    "infer-configs": ("从脚本源码推断缺失的训练超参", []),
     "results": ("浏览与对比 experiments/ 下的原始结果文件", []),
 }
 
@@ -334,6 +352,70 @@ def cmd_completeness(rest: list[str]) -> int:
     return _run_script("scripts/audit_record_completeness.py", rest)
 
 
+def cmd_chinchilla(rest: list[str]) -> int:
+    return _run_script("scripts/run_chinchilla_budget.py", rest)
+
+
+def cmd_ladder(rest: list[str]) -> int:
+    return _run_script("scripts/run_budget_ladder.py", rest)
+
+
+def cmd_capacity(rest: list[str]) -> int:
+    return _run_script("scripts/run_capacity_threshold.py", rest)
+
+
+def cmd_attn_ablation(rest: list[str]) -> int:
+    return _run_script("scripts/run_attention_ablation.py", rest)
+
+
+def cmd_soup(rest: list[str]) -> int:
+    return _run_script("scripts/run_model_soup.py", rest)
+
+
+def cmd_seed_robust(rest: list[str]) -> int:
+    return _run_script("scripts/run_seed_robustness.py", rest)
+
+
+def cmd_lambada(rest: list[str]) -> int:
+    return _run_script("scripts/run_lambada.py", rest)
+
+
+def cmd_benchmark(rest: list[str]) -> int:
+    return _run_script("scripts/run_external_benchmark.py", rest)
+
+
+def cmd_bench_kv(rest: list[str]) -> int:
+    return _run_script("scripts/bench_kv_cache.py", rest)
+
+
+def cmd_bench_infer(rest: list[str]) -> int:
+    return _run_script("scripts/bench_inference_optimization.py", rest)
+
+
+def cmd_verify_numerics(rest: list[str]) -> int:
+    return _run_script("scripts/verify_numerics.py", rest)
+
+
+def cmd_eos_diag(rest: list[str]) -> int:
+    return _run_script("scripts/diagnose_eos_behavior.py", rest)
+
+
+def cmd_gate_value(rest: list[str]) -> int:
+    return _run_script("scripts/quantify_gate_value.py", rest)
+
+
+def cmd_pipeline_chunked(rest: list[str]) -> int:
+    return _run_script("scripts/run_pipeline_chunked.py", rest)
+
+
+def cmd_export_configs(rest: list[str]) -> int:
+    return _run_script("scripts/export_configs_from_records.py", rest)
+
+
+def cmd_infer_configs(rest: list[str]) -> int:
+    return _run_script("scripts/infer_configs_from_source.py", rest)
+
+
 def cmd_index(rest: list[str]) -> int:
     rc = _run_script("scripts/build_experiment_index.py", rest)
     rc |= _run_script("scripts/build_decision_log.py", [])
@@ -392,13 +474,13 @@ def print_catalog() -> None:
     print("=" * 78)
     groups: list[tuple[str, list[str]]] = [
         ("项目体检", ["info", "assets"]),
-        ("数据", ["fetch", "clean", "tokenize"]),
+        ("数据", ["fetch", "clean", "tokenize", "pipeline-chunked"]),
         ("模型", ["train", "generate", "evaluate"]),
         ("后训练", ["sft", "dpo", "rlvr", "grpo"]),
-        ("验证与审计", ["gates", "audit", "acceptance", "verify",
-                      "passk", "server-check"]),
+        ("实验", ["chinchilla", "ladder", "capacity", "attn-ablation", "soup", "lambada", "benchmark", "bench-kv", "bench-infer", "seed-robust"]),
+        ("验证与审计", ["gates", "audit", "acceptance", "verify", "passk", "server-check", "verify-numerics", "eos-diag", "gate-value"]),
         ("互操作", ["export", "serve"]),
-        ("实验库", ["records", "index", "completeness", "results"]),
+        ("实验库", ["records", "index", "completeness", "results", "export-configs", "infer-configs"]),
     ]
     for title, keys in groups:
         print(f"\n[{title}]")
