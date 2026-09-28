@@ -92,6 +92,7 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "index": ("重建实验记录索引与可追溯性报告", []),
     "completeness": ("审计实验记录的超参完整性（能否重跑）", []),
     "const-fields": ("字段级常量检测（找出恒为同一值的字段）", []),
+    "repro-check": ("复现校验：报告数字能否从产物重新算出", []),
 
     # ---- 本轮新增的实验脚本（此前只有 7/23 被接入）
     "chinchilla": ("Chinchilla 预算训练（指定规模与 token 预算）", []),
@@ -359,6 +360,10 @@ def cmd_results(rest: list[str]) -> int:
     return _run_script("scripts/explore_results.py", rest)
 
 
+def cmd_repro_check(rest: list[str]) -> int:
+    return _run_script("scripts/verify_reported_numbers.py", rest)
+
+
 def cmd_const_fields(rest: list[str]) -> int:
     return _run_script("scripts/detect_constant_fields.py", rest)
 
@@ -462,6 +467,7 @@ HANDLERS = {
     "index": cmd_index,
     "completeness": cmd_completeness,
     "const-fields": cmd_const_fields,
+    "repro-check": cmd_repro_check,
     "results": cmd_results,
     "passk": cmd_passk,
     "server-check": cmd_server_check,
