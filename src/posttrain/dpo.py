@@ -626,7 +626,7 @@ def train_dpo(cfg: DPOConfig, verbose: bool = True) -> dict:
     result["data_mode"] = cfg.data_mode
 
     if verbose:
-        print(f"\n[DPO 完成]")
+        print("\n[DPO 完成]")
         print(f"  β = {cfg.beta}")
         print(f"  验证偏好准确率: {result['final_eval_accuracy']:.1%}")
         print(f"  验证隐式奖励边际: {result['final_eval_margin']:+.4f}")

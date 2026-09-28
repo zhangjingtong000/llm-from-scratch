@@ -21,7 +21,6 @@ import torch  # noqa: E402
 from model.transformer import (  # noqa: E402
     ALiBi,
     Attention,
-    FeedForward,
     LayerNorm,
     ModelConfig,
     RMSNorm,
@@ -29,7 +28,6 @@ from model.transformer import (  # noqa: E402
     Transformer,
     apply_rope,
     config_0_1b,
-    config_small,
     config_tiny,
     rotate_half,
 )
@@ -56,7 +54,7 @@ def test_layernorm() -> None:
     out = norm(x)
     assert torch.allclose(out.mean(-1), torch.zeros(2, 10), atol=1e-5)
     assert torch.allclose(out.std(-1, unbiased=False), torch.ones(2, 10), atol=1e-2)
-    print(f"  [PASS] LayerNorm: 均值≈0, 标准差≈1")
+    print("  [PASS] LayerNorm: 均值≈0, 标准差≈1")
 
 
 def test_rope_shapes() -> None:
@@ -77,7 +75,7 @@ def test_rope_shapes() -> None:
     norm_after = q_r.norm(dim=-1)
     assert torch.allclose(norm_before, norm_after, atol=1e-4), \
         "RoPE 应保持向量模长"
-    print(f"  [PASS] RoPE: 形状正确，旋转保持模长")
+    print("  [PASS] RoPE: 形状正确，旋转保持模长")
 
 
 def test_rope_relative_position() -> None:
@@ -128,7 +126,7 @@ def test_rotate_half() -> None:
     out = rotate_half(x)
     expected = torch.tensor([[-3.0, -4.0, 1.0, 2.0]])
     assert torch.allclose(out, expected), f"实际: {out}"
-    print(f"  [PASS] rotate_half 正确")
+    print("  [PASS] rotate_half 正确")
 
 
 def test_alibi() -> None:
@@ -175,7 +173,7 @@ def test_attention_shapes() -> None:
         x = torch.randn(2, 16, 128)
         out, cache = attn(x)
         assert out.shape == (2, 16, 128), f"{attn_type} 输出形状: {out.shape}"
-    print(f"  [PASS] 注意力 MHA/GQA/MQA 三种模式形状正确")
+    print("  [PASS] 注意力 MHA/GQA/MQA 三种模式形状正确")
 
 
 def test_causality() -> None:
@@ -342,7 +340,7 @@ def test_ignore_index() -> None:
             logits.view(-1, 100), targets.view(-1), ignore_index=-100
         )
     diff = abs(out["loss"].item() - manual.item())
-    assert diff < 1e-5, f"ignore_index 处理错误"
+    assert diff < 1e-5, "ignore_index 处理错误"
     print(f"  [PASS] ignore_index: mask 后损失 {out['loss'].item():.4f}")
 
 
@@ -389,7 +387,7 @@ def test_0_1b_param_count() -> None:
     print(f"        ffn: {bd['ffn']:,} ({bd['ffn_ratio']:.1%})")
 
     assert 80e6 < n < 150e6, f"参数量 {n/1e6:.1f}M 不在 0.1B 量级"
-    print(f"  [PASS] 0.1B 配置参数量合理")
+    print("  [PASS] 0.1B 配置参数量合理")
 
 
 def test_generate() -> None:

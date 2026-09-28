@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sys
 import time
 from dataclasses import dataclass, field, asdict
@@ -365,7 +364,7 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     # ---- 训练
     model.train()
     if verbose:
-        print(f"\n[训练开始]")
+        print("\n[训练开始]")
         print(f"  micro_batch={cfg.micro_batch_size} × "
               f"accum={cfg.grad_accum_steps} × seq={cfg.seq_len} "
               f"= {cfg.global_batch_tokens:,} tokens/step")
@@ -529,7 +528,7 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     }
 
     if verbose:
-        print(f"\n[训练完成]")
+        print("\n[训练完成]")
         print(f"  最终评估损失: {final_eval:.4f}")
         print(f"  已见 token:   {tokens_seen:,} ({tokens_seen/1e6:.1f}M)")
         print(f"  耗时:         {elapsed:.1f}s ({elapsed/60:.1f} 分钟)")

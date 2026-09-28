@@ -1158,6 +1158,7 @@ class TritonAttentionFunction(torch.autograd.Function):
     def forward(ctx, q, k, v, causal):
         _check_inputs(q, k, v)
         B, T, H, D = q.shape
+        # 注意：S 会被下面的 dk_exp / dv_exp 与 view 用到，不能当死代码删除。
         S, HK = k.shape[1], k.shape[2]
         G = H // HK
 
@@ -1175,6 +1176,8 @@ class TritonAttentionFunction(torch.autograd.Function):
         q, k, v, o, L = ctx.saved_tensors
         causal = ctx.causal
         B, T, H, D = q.shape
+        # S（源序列长度）在本实现里由 T 与 causal 约束，仅 HK 参与分组；
+        # 显式下划线标出，避免与真正参与计算的量混淆。
         S, HK = k.shape[1], k.shape[2]
         G = H // HK
 

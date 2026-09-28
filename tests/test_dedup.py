@@ -21,7 +21,6 @@ from data.dedup import (  # noqa: E402
     SimHashDedup,
     SuffixArrayDedup,
     build_dedup_method,
-    hash_str_i64,
     iter_shingles,
     run_dedup,
 )
@@ -43,7 +42,7 @@ def test_iter_shingles() -> None:
     # 空白归一化
     sh = list(iter_shingles("a  b\n\nc", k=3))
     assert sh == ["a b", " b ", "b c"], f"实际: {sh}"
-    print(f"  [PASS] shingle 生成正确")
+    print("  [PASS] shingle 生成正确")
 
 
 def test_exact_dedup() -> None:
@@ -69,7 +68,7 @@ def test_exact_dedup_whitespace() -> None:
     ]
     _, r = run_dedup(docs, m)
     assert r.n_dup == 1, f"空白差异应被视为重复，实际检出 {r.n_dup}"
-    print(f"  [PASS] 精确去重忽略空白差异")
+    print("  [PASS] 精确去重忽略空白差异")
 
 
 def test_minhash_state_consistency() -> None:
@@ -207,9 +206,9 @@ def test_method_ordering() -> None:
         keep, r = run_dedup(docs, m)
         rates[name] = r.dup_rate
 
-    print(f"        检出率: " + ", ".join(f"{k}={v:.2%}" for k, v in rates.items()))
+    print("        检出率: " + ", ".join(f"{k}={v:.2%}" for k, v in rates.items()))
     assert rates["exact"] > 0, "精确去重应检出明确重复"
-    print(f"  [PASS] 方法检出率关系合理")
+    print("  [PASS] 方法检出率关系合理")
 
 
 def test_all_methods_available() -> None:

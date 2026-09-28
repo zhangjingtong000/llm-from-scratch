@@ -230,7 +230,24 @@ class ExperimentStore:
         return exp
 
     def save(self, exp: Experiment) -> Path:
-        """保存实验记录，并更新索引。"""
+        """保存实验记录，并更新索引。
+
+        保存前做一次**完整性校验**（只警告，不阻断）。
+
+        ## 为什么要在源头校验
+
+        一次事后审计发现：**93 条训练类记录里，完整可重跑的是 0 条**。
+        原因是各脚本记录 config 的习惯不一致——
+        有的只记模型字段，有的只记数据路径，训练超参则完全没进记录，
+        只存在于脚本的 argparse 默认值里。
+
+        后果是：**脚本默认值一旦改动，历史实验就无法复现，而且记录里
+        不会留下任何痕迹**。这是本项目反复记录的那类静默失效——
+        配置不入库 → 默认值漂移 → 追溯失效，全程无异常。
+
+        在源头加一条警告，比事后审计 253 条记录便宜得多。
+        """
+        self._warn_incomplete(exp)
         module_dir = self.root / exp.module
         module_dir.mkdir(parents=True, exist_ok=True)
         path = module_dir / f"{exp.name}__{exp.exp_id}.json"
@@ -240,6 +257,37 @@ class ExperimentStore:
         )
         self._update_index(exp, path)
         return path
+
+    # 训练类模块：这些模块的实验应当记录完整的可重跑信息
+    TRAINING_MODULES = {
+        "pretrain", "scaling", "architecture", "arch-ablation",
+        "posttrain", "posttrain-sft", "posttrain-dpo", "posttrain-rlvr",
+        "agent",
+    }
+    # 可重跑所需的最小字段集（config 或 metrics 任一命中即可）
+    REQUIRED_ANY = {
+        "模型": ["vocab_size", "d_model"],
+        "seq_len": ["seq_len"],
+        "batch": ["micro_batch_size", "micro_batch", "batch_size"],
+        "lr": ["lr"],
+        "步数/预算": ["max_steps", "n_steps", "steps", "n_tokens", "max_tokens"],
+        "数据来源": ["data_dir", "data_prefix", "tokenizer", "input"],
+    }
+
+    def _warn_incomplete(self, exp: Experiment) -> None:
+        """对训练类实验检查可重跑字段，缺失则打印警告。"""
+        if exp.module not in self.TRAINING_MODULES:
+            return
+        merged = {**exp.config, **exp.metrics}
+        missing = [label for label, keys in self.REQUIRED_ANY.items()
+                   if not any(k in merged for k in keys)]
+        if exp.seed is None and "seed" not in exp.config:
+            missing.append("seed")
+        if missing:
+            print(f"[记录不完整] {exp.module}/{exp.name} 缺少："
+                  f"{'、'.join(missing)}")
+            print("             重跑需要这些字段；它们可能只存在于脚本的"
+                  " argparse 默认值里，改动后无法追溯。")
 
     def _update_index(self, exp: Experiment, path: Path) -> None:
         index: list[dict[str, Any]] = []

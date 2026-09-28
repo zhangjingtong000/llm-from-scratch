@@ -67,9 +67,16 @@ def test_vector_add() -> bool:
 
     expected = x + y
     max_err = (out - expected).abs().max().item()
-    ok = max_err < 1e-5
-    print(f"  {'[PASS]' if ok else '[FAIL]'} vector_add: n={n}, max_err={max_err:.3e}")
-    return ok
+    print(f"  vector_add: n={n}, max_err={max_err:.3e}")
+    # ## 这里原本是 `ok = ...; return ok`
+    #
+    # pytest **忽略测试函数的返回值**，所以那种写法下这个测试
+    # 无论 kernel 是否正确都显示 PASS——测试套件看起来在验证
+    # 数值正确性，实际上什么都没验证。
+    #
+    # 这是本项目记录的第 26 条静默失效：**测试自身的 API 误用
+    # 让断言从未生效**，而症状只是"一直通过"。
+    assert max_err < 1e-5, f"vector_add 数值不符：max_err={max_err:.3e}"
 
 
 def test_softmax() -> bool:
@@ -83,9 +90,9 @@ def test_softmax() -> bool:
 
     expected = torch.softmax(x, dim=-1)
     max_err = (out - expected).abs().max().item()
-    ok = max_err < 1e-5
-    print(f"  {'[PASS]' if ok else '[FAIL]'} softmax: shape=({n_rows},{n_cols}), max_err={max_err:.3e}")
-    return ok
+    print(f"  softmax: shape=({n_rows},{n_cols}), max_err={max_err:.3e}")
+    # 同 test_vector_add：return 不会让 pytest 判定失败，必须用 assert
+    assert max_err < 1e-5, f"softmax 数值不符：max_err={max_err:.3e}"
 
 
 def test_autotune() -> bool:
@@ -115,10 +122,12 @@ def test_autotune() -> bool:
 
     max_err = (out - (x + y)).abs().max().item()
     best = _add_autotune.best_config
-    ok = max_err < 1e-5
-    print(f"  {'[PASS]' if ok else '[FAIL]'} autotune: 最优配置 BLOCK_SIZE={best.kwargs.get('BLOCK_SIZE')}, "
+    print(f"  autotune: 最优配置 BLOCK_SIZE={best.kwargs.get('BLOCK_SIZE')}, "
           f"num_warps={best.num_warps}, max_err={max_err:.3e}")
-    return ok
+    # 同前两个：必须用 assert。此外这里还额外验证 autotune 真的选出了配置——
+    # 否则「autotune 可用」这个断言在 best_config 为空时也会通过。
+    assert best is not None, "autotune 未产生 best_config"
+    assert max_err < 1e-5, f"autotune 路径数值不符：max_err={max_err:.3e}"
 
 
 def main() -> int:
@@ -134,21 +143,36 @@ def main() -> int:
     print(f"  Compute Cap : {torch.cuda.get_device_capability(0)}")
     print()
 
-    results = []
-    print("[1] 最简 kernel 编译与执行")
-    results.append(test_vector_add())
-    print("\n[2] 归约操作与数值精度")
-    results.append(test_softmax())
-    print("\n[3] Autotune 机制")
-    results.append(test_autotune())
+    # ## 这里为什么从 `sum(results)` 改成了 try/except
+    #
+    # 三个测试函数原本写成 `return ok`，于是 `main()` 可以 `sum(results)`
+    # 统计通过数。但 pytest **忽略返回值**——那三个测试因此**永远显示通过**，
+    # 即使 kernel 完全算错（详见 `reports/静默失效登记册.md` 的 SF-26）。
+    #
+    # 改成 `assert` 后函数返回 None，`sum()` 会直接 TypeError。
+    # 因此这里改为逐个捕获 AssertionError：
+    # **断言失败被记为失败，而不是被静默跳过**。
+    checks = [
+        ("[1] 最简 kernel 编译与执行", test_vector_add),
+        ("[2] 归约操作与数值精度", test_softmax),
+        ("[3] Autotune 机制", test_autotune),
+    ]
+    n_pass = 0
+    for title, fn in checks:
+        print(title)
+        try:
+            fn()
+            n_pass += 1
+        except AssertionError as exc:
+            print(f"  [FAIL] {exc}")
+        print()
 
-    print("\n" + "=" * 70)
-    passed = sum(results)
-    print(f"结果: {passed}/{len(results)} 通过")
-    if passed == len(results):
+    print("=" * 70)
+    print(f"结果: {n_pass}/{len(checks)} 通过")
+    if n_pass == len(checks):
         print("Triton 链路完全可用，可以进行 attention kernel 开发。")
     print("=" * 70)
-    return 0 if passed == len(results) else 1
+    return 0 if n_pass == len(checks) else 1
 
 
 if __name__ == "__main__":

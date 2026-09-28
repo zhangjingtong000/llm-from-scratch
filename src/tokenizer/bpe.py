@@ -250,7 +250,8 @@ class BPETokenizer:
           pair_counts[pair]   : pair 的加权频次
           pair_to_words[pair] : 含该 pair 的词块索引集合（倒排表）
         """
-        n_words = len(words)
+        # n_words 只用于规模说明；显式下划线避免 lint 噪声
+        _n_words = len(words)
 
         pair_counts: Counter[tuple[int, int]] = Counter()
         pair_to_words: dict[tuple[int, int], set[int]] = defaultdict(set)

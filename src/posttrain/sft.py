@@ -994,8 +994,8 @@ def train_sft(
         print(f"       回答与问题重叠的样本: {n_copied}/{len(examples)} "
               f"({n_copied/len(examples):.1%})")
         if n_copied > len(examples) * 0.5:
-            print(f"       ⚠ 过半样本的回答≈问题内容的复制，"
-                  f"模型可能学成『复读机』而非『求解器』")
+            print("       ⚠ 过半样本的回答≈问题内容的复制，"
+                  "模型可能学成『复读机』而非『求解器』")
         if train_ds.n_truncated:
             print(f"       其中 {train_ds.n_truncated} 条被截断")
 
@@ -1144,7 +1144,7 @@ def train_sft(
     result["model_path"] = model_path
 
     if verbose:
-        print(f"\n[SFT 完成]")
+        print("\n[SFT 完成]")
         print(f"  最终验证损失: {result['final_eval_loss']:.4f}")
         print(f"  训练损失: {result['train_loss_first10']:.4f} -> "
               f"{result['train_loss_last10']:.4f}")

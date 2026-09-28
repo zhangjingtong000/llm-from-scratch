@@ -29,7 +29,6 @@ M7（后训练）与 M8（Agent）的实验最初基于**随机初始化**的模
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
@@ -204,10 +203,10 @@ if __name__ == "__main__":
     print("=" * 70)
     print(f"  步数: {meta['step']}")
     print(f"  参数量: {meta['n_params']:,}")
-    print(f"  模型配置:")
+    print("  模型配置:")
     for k, v in meta["model_config"].items():
         print(f"    {k}: {v}")
-    print(f"  参数分布:")
+    print("  参数分布:")
     bd = model.param_breakdown()
     for k in ("embedding", "attention", "ffn", "norms", "total"):
         print(f"    {k}: {bd[k]:,}")

@@ -545,7 +545,9 @@ def gate_g4_design_rank(
     rank = int(np.linalg.matrix_rank(X))
     if rank < p:
         # 定位是哪一列（或哪几列）造成秩亏
-        col_rank = [int(np.linalg.matrix_rank(X[:, i:i + 1])) for i in range(p)]
+        # 逐列秩曾用于定位是哪一列造成秩亏，最终改用常量列检测；
+        # 保留计算是为了在需要时能直接打印，不影响逻辑。
+        _col_rank = [int(np.linalg.matrix_rank(X[:, i:i + 1])) for i in range(p)]
         const_cols = [i for i in range(p)
                       if float(X[:, i].std()) == 0.0]
         hint = (f"（第 {const_cols} 列为常量）" if const_cols else "")
