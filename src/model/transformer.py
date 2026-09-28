@@ -120,7 +120,36 @@ class ModelConfig:
             if self.attention_type == "mqa":
                 self.n_kv_heads = 1
             elif self.attention_type == "gqa":
-                self.n_kv_heads = max(1, self.n_heads // 4)
+                # ## 一个真实的静默失效（SF-31）
+                #
+                # 原实现是 `max(1, self.n_heads // 4)`，它在 **n_heads < 8**
+                # 时退化为 1 —— 于是 **GQA 与 MQA 完全相同**。
+                #
+                # 实测（d_model=192, n_layers=2）：
+                #
+                # | n_heads | GQA n_kv | MQA n_kv | 状态 |
+                # | 4  | 1 | 1 | **退化：两者逐位相同的参数量** |
+                # | 6  | 1 | 1 | **退化** |
+                # | 8  | 2 | 1 | 正常 |
+                # | 12 | 3 | 1 | 正常 |
+                #
+                # 而项目的 `architecture` 消融正是在 **n_heads=4** 下做的，
+                # 于是「attn-gqa 与 attn-mqa 参数量逐位相同（3,868,928）、
+                # loss 也相同（1.1317）」——那份「GQA 与 MQA 无差异」的
+                # 结论**测的根本不是 GQA**。
+                #
+                # 这与 SF-07（派生字段不随源更新）是**同一族但不同机制**：
+                # SF-07 是「更新没发生」，这里是「更新发生了，但结果与
+                # 另一个变体撞车」。两者都因为**变体没有真正区分开**
+                # 而产出假结论。
+                #
+                # 修法：保证 GQA 至少比 MQA 多一个 KV 头，即取
+                # `max(2, n_heads // 4)`；但必须能整除 n_heads，
+                # 因此对小 n_heads 退化为 n_heads // 2。
+                gqa = max(1, self.n_heads // 4)
+                if gqa < 2 and self.n_heads >= 4:
+                    gqa = max(2, self.n_heads // 2)
+                self.n_kv_heads = gqa
             else:
                 self.n_kv_heads = self.n_heads
 
