@@ -109,24 +109,6 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "export-configs": ("从实验记录导出配置文件", []),
     "infer-configs": ("从脚本源码推断缺失的训练超参", []),
     "results": ("浏览与对比 experiments/ 下的原始结果文件", []),
-    "fetch": cmd_fetch,
-    "chinchilla": cmd_chinchilla,
-    "ladder": cmd_ladder,
-    "capacity": cmd_capacity,
-    "attn-ablation": cmd_attn_ablation,
-    "soup": cmd_soup,
-    "seed-robust": cmd_seed_robust,
-    "lambada": cmd_lambada,
-    "benchmark": cmd_benchmark,
-    "bench-kv": cmd_bench_kv,
-    "bench-infer": cmd_bench_infer,
-    "verify-numerics": cmd_verify_numerics,
-    "eos-diag": cmd_eos_diag,
-    "gate-value": cmd_gate_value,
-    "pipeline-chunked": cmd_pipeline_chunked,
-    "export-configs": cmd_export_configs,
-    "infer-configs": cmd_infer_configs,
-    "device": cmd_device,
 }
 
 
@@ -261,6 +243,10 @@ def cmd_info(rest: list[str]) -> int:
 
 def cmd_assets(rest: list[str]) -> int:
     return _run_script("scripts/count_project_assets.py", rest)
+
+
+def cmd_fetch(rest: list[str]) -> int:
+    return _run_script("src/data/fetch.py", rest)
 
 
 def cmd_clean(rest: list[str]) -> int:
@@ -464,6 +450,23 @@ HANDLERS = {
     "server-check": cmd_server_check,
     "export": cmd_export,
     "serve": cmd_serve,
+    "fetch": cmd_fetch,
+    "chinchilla": cmd_chinchilla,
+    "ladder": cmd_ladder,
+    "capacity": cmd_capacity,
+    "attn-ablation": cmd_attn_ablation,
+    "soup": cmd_soup,
+    "seed-robust": cmd_seed_robust,
+    "lambada": cmd_lambada,
+    "benchmark": cmd_benchmark,
+    "bench-kv": cmd_bench_kv,
+    "bench-infer": cmd_bench_infer,
+    "verify-numerics": cmd_verify_numerics,
+    "eos-diag": cmd_eos_diag,
+    "gate-value": cmd_gate_value,
+    "pipeline-chunked": cmd_pipeline_chunked,
+    "export-configs": cmd_export_configs,
+    "infer-configs": cmd_infer_configs,
 }
 
 
