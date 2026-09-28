@@ -69,11 +69,43 @@ CKPT_DIR = EXPERIMENTS_DIR / "checkpoints"
 class Engine:
     """常驻的推理引擎：一次加载，多次服务。"""
 
-    def __init__(self, checkpoint: str, tokenizer: str, device: str) -> None:
+    def __init__(self, checkpoint: str, tokenizer: str, device: str,
+                 compile_model: bool = False) -> None:
         self.lock = threading.Lock()
         t0 = time.perf_counter()
         self.model, self.tok, meta = load_pretrained(
             checkpoint, tokenizer, device=device, verbose=False)
+
+        # ## 为什么服务里值得开 compile
+        #
+        # 实测（`scripts/bench_inference_optimization.py`，7.9M 模型）：
+        #
+        #   no_grad            32.0 ms
+        #   inference_mode     27.7 ms
+        #   torch.compile       2.66 ms   ← **12.0×**
+        #
+        # 但首次编译要 17 秒。**盈亏平衡点约 579 次调用**——
+        # 因此它适合常驻服务，不适合一次性脚本。
+        #
+        # 另注：即使编译后仍占理论计算时间的 71 倍，
+        # 说明瓶颈是**逐层 Python 循环**，不是算子本身。
+        self.compile_sec = 0.0
+        if compile_model:
+            tc = time.perf_counter()
+            try:
+                self.model = torch.compile(self.model,
+                                           mode="reduce-overhead",
+                                           dynamic=False)
+                # 触发编译（否则第一次请求会背这个开销）
+                dummy = torch.zeros((1, 1), dtype=torch.long, device=device)
+                with torch.inference_mode():
+                    self.model(dummy)
+                torch.cuda.synchronize() if device == "cuda" else None
+                self.compile_sec = time.perf_counter() - tc
+            except Exception:  # noqa: BLE001
+                # 编译失败不该让服务起不来——退回未编译路径
+                self.compile_sec = -1.0
+
         self.load_sec = time.perf_counter() - t0
         self.cfg = meta["model_config"]
         self.n_params = meta["n_params"]
@@ -85,7 +117,7 @@ class Engine:
         self.n_tokens_out = 0
         self.latencies: list[float] = []
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def generate(self, prompt: str, max_new_tokens: int = 48,
                  temperature: float = 1.0, top_k: int = 0,
                  top_p: float = 1.0, seed: int | None = None) -> dict:
@@ -173,6 +205,8 @@ def make_handler(engine: Engine):
                     "n_params": engine.n_params,
                     "model": engine.cfg,
                     "n_requests": engine.n_requests,
+                    "compiled": bool(engine.compile_sec),
+                    "compile_sec": round(engine.compile_sec, 2),
                 })
             elif self.path.startswith("/stats"):
                 self._send(200, engine.stats())
@@ -218,6 +252,9 @@ def main() -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--compile", action="store_true",
+                    help="启用 torch.compile（实测 12×，但首次编译约 17s，"
+                         "盈亏平衡点约 579 次调用；适合常驻服务）")
     args = ap.parse_args()
 
     ckpt = Path(args.checkpoint)
@@ -229,10 +266,13 @@ def main() -> int:
     print("=" * 78)
     print("推理服务")
     print("=" * 78)
-    engine = Engine(str(ckpt), args.tokenizer, args.device)
+    engine = Engine(str(ckpt), args.tokenizer, args.device,
+                    compile_model=args.compile)
     print(f"checkpoint : {ckpt.name}")
     print(f"参数量     : {engine.n_params:,}")
-    print(f"加载耗时   : {engine.load_sec:.1f}s")
+    print(f"加载耗时   : {engine.load_sec:.1f}s"
+          + (f"（含 torch.compile {engine.compile_sec:.1f}s）"
+             if engine.compile_sec else ""))
     print(f"监听       : http://{args.host}:{args.port}")
     print()
     print("端点：")
