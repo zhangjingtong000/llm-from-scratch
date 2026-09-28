@@ -97,6 +97,7 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     # ---- 本轮新增的实验脚本（此前只有 7/23 被接入）
     "chinchilla": ("Chinchilla 预算训练（指定规模与 token 预算）", []),
     "cap-curve": ("能力曲线：用连续指标（log-prob 排名）测门槛", []),
+    "paired": ("配对检验：消除探针难度方差，判断差异显著性", []),
     "ladder": ("预算阶梯：扫描 tokens/param", []),
     "capacity": ("容量门槛：固定数据扫描参数量", []),
     "attn-ablation": ("注意力变体消融（MHA/GQA/MQA，含 n_kv 梯度）", []),
@@ -372,6 +373,10 @@ def cmd_completeness(rest: list[str]) -> int:
     return _run_script("scripts/audit_record_completeness.py", rest)
 
 
+def cmd_paired(rest: list[str]) -> int:
+    return _run_script("scripts/run_paired_test.py", rest)
+
+
 def cmd_cap_curve(rest: list[str]) -> int:
     return _run_script("scripts/run_capability_curve.py", rest)
 
@@ -476,6 +481,7 @@ HANDLERS = {
     "fetch": cmd_fetch,
     "chinchilla": cmd_chinchilla,
     "cap-curve": cmd_cap_curve,
+    "paired": cmd_paired,
     "ladder": cmd_ladder,
     "capacity": cmd_capacity,
     "attn-ablation": cmd_attn_ablation,
@@ -522,7 +528,7 @@ def print_catalog() -> None:
         ("数据", ["fetch", "clean", "tokenize", "pipeline-chunked"]),
         ("模型", ["train", "generate", "evaluate"]),
         ("后训练", ["sft", "dpo", "rlvr", "grpo"]),
-        ("实验", ["chinchilla", "cap-curve", "ladder", "capacity", "attn-ablation", "soup", "lambada", "benchmark", "bench-kv", "bench-infer", "seed-robust"]),
+        ("实验", ["chinchilla", "cap-curve", "paired", "ladder", "capacity", "attn-ablation", "soup", "lambada", "benchmark", "bench-kv", "bench-infer", "seed-robust"]),
         ("验证与审计", ["gates", "audit", "acceptance", "verify", "passk", "server-check", "verify-numerics", "eos-diag", "gate-value"]),
         ("互操作", ["export", "serve"]),
         ("实验库", ["records", "index", "completeness", "results", "export-configs", "infer-configs"]),
