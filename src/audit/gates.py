@@ -93,7 +93,7 @@ GATE_DESCRIPTIONS: dict[str, str] = {
     "G0": "契约层：shape/dtype/device + 语义契约（错位、掩码、配对）",
     "G1": "不变量层：性质测试（计数守恒、单调性、参数量公式）",
     "G2": "审计层：覆盖率、可训练参数清单、派生量重算、退化检测",
-    "G3": "判据层：全混淆矩阵、分母检查、三层 oracle 差值、扰动稳健性",
+    "G3": "判据层：全混淆矩阵、分母检查、三层 oracle 差值、扰动稳健性、聚合一致性",
     "G4": "统计层：设计矩阵秩与条件数、等价检验（TOST）",
     "G5": "协议层：计时协议声明 + 协议敏感性分析",
     "G6": "元层：注入测试，量化 G0–G5 的检出率",
@@ -641,6 +641,81 @@ def gate_g3_perturbation_invariance(
         f"**语义上应当翻转答案的变换没有改变结论**，"
         f"说明判据测的是位置或表面流畅度，而不是内容。"
         f"（SF-27 与 SF-29 都是这一侧失败）",
+    )
+
+
+def gate_g3_aggregate_consistency(
+    overall: float,
+    components: dict[str, float],
+    label: str = "聚合指标",
+    tolerance: float = 0.05,
+) -> GateResult:
+    """聚合量不能掩盖分项的分歧。
+
+    ## 从什么事故提炼
+
+    今晚整合第四类探针时发现：
+
+    | 类别 | n | 4.66M | 12.7M | 26.5M | 109.5M | 方向 |
+    | --- | ---: | ---: | ---: | ---: | ---: | --- |
+    | addzero | 137 | 2.354 | 1.532 | 1.815 | 1.760 | 非单调 |
+    | addzero_1tok | 99 | 3.128 | 2.359 | 2.943 | 2.736 | 非单调 |
+    | **realtext** | 174 | 1.815 | 1.633 | 1.518 | 1.463 | **单调** |
+    | repeat | 87 | 1.657 | 2.275 | 1.485 | 1.316 | 非单调 |
+    | **混合值** | 497 | 1.98 | 1.78 | 1.57 | 1.58 | **看似单调** |
+
+    **混合值显示单调，而四类各自全部非单调。**
+
+    更直接的证据：扩样本前后，混合值的**方向翻转了**——
+    扩样本前 `realtext` 占 2/3 时混合值单调；
+    扩样本后合成类占多数时混合值非单调。
+
+    > **混合值的方向取决于哪一类样本多。**
+
+    ## 这条 gate 检查什么
+
+    给定聚合量与各分项，检查**分项之间是否一致**：
+
+      - 若所有分项与 `overall` 同向（都高于或都低于总体）→ 通过
+      - 若有分项与总体**反向** → **失败**（聚合掩盖了分歧）
+
+    ## 与规则一（扰动稳健性）的区别
+
+    | gate | 检查什么 |
+    | --- | --- |
+    | `perturbation_invariance` | 判据是否在测它**声称**的东西 |
+    | **`aggregate_consistency`** | **聚合是否掩盖了分项分歧** |
+
+    两者同族（都是「指标层面的可信度」），但角度不同。
+    """
+    if not components:
+        return _fail("G3", "aggregate_consistency",
+                     f"{label}：没有分项，无法检查")
+
+    # ## 命名要精确（这里曾写反）
+    #
+    # 第一版用 `above` / `below` 命名，但 detail 里说成「在总体之上/之下」，
+    # 而实际含义是「数值小于/大于总体」——**文字与变量名方向相反**。
+    #
+    # 改用 `lower` / `higher`，直接对应数值大小，避免歧义。
+    lower = [k for k, v in components.items() if v < overall]
+    higher = [k for k, v in components.items() if v > overall]
+
+    if not lower or not higher:
+        side = "低于" if not higher else "高于"
+        return _ok("G3", "aggregate_consistency",
+                   f"{label}：{len(components)} 个分项的数值全部{side}"
+                   f"总体 {overall:.4f}，方向一致")
+
+    spread = max(components.values()) - min(components.values())
+    return _fail(
+        "G3", "aggregate_consistency",
+        f"{label}：分项方向不一致——"
+        f"{lower} 的数值低于总体 {overall:.4f}，"
+        f"{higher} 的数值高于总体（极差 {spread:.4f}）。"
+        f"**聚合量掩盖了分歧，不能作为结论。**"
+        f"（今晚的实证：混合值单调而四类各自非单调；"
+        f"且扩样本后混合值方向翻转）",
     )
 
 
