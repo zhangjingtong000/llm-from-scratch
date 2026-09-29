@@ -103,6 +103,24 @@ class ModelConfig:
     # dropout（预训练用 0.0，SFT 可调）
     dropout: float = 0.0
 
+    # ---- 多 token 预测（MTP，DeepSeek-V3 的做法）
+    #
+    # 主干只预测下一个 token。MTP 在主干之上再挂 D 个「深度」模块，
+    # 深度 k 拿**上一深度的隐状态**与**第 i+k 个 token 的 embedding**
+    # 拼接后再过一层 transformer block，去预测第 i+k+1 个 token：
+    #
+    #     h'_i = M_k[ RMSNorm(h_i^{k-1}) ; RMSNorm(Emb(t_{i+k})) ]
+    #     h_i^k = TRM_k(h'_i)
+    #     p_{i+k+1} = OutHead(h_i^k)          ← 与主干**共享**输出头
+    #
+    # 训练损失 = 主干 CE + λ · mean_k(第 k 深度的 CE)。
+    #
+    # 为什么有用：它逼着隐状态 h_i 携带**不止一步**的未来信息，
+    # 相当于给表示加了一个更长的预测视野。推理时这些深度还能当
+    # 自草稿用（见推理侧的推测解码），不需要再单独训一个小模型。
+    n_mtp_depths: int = 0
+    mtp_loss_weight: float = 0.1
+
     # ---- 架构变体开关（消融实验用）
     norm_type: str = "rmsnorm"        # rmsnorm | layernorm
     norm_position: str = "pre"        # pre | post
@@ -455,6 +473,18 @@ class ModelConfig:
                 "而不是让这个开关静默失效。"
             )
 
+        if self.n_mtp_depths < 0:
+            raise ValueError(
+                f"n_mtp_depths 不能为负，实际 {self.n_mtp_depths}"
+            )
+        if self.n_mtp_depths > 0 and self.mtp_loss_weight <= 0:
+            raise ValueError(
+                f"开了 {self.n_mtp_depths} 个 MTP 深度但 mtp_loss_weight="
+                f"{self.mtp_loss_weight} ≤ 0：MTP 模块的参数**拿不到任何"
+                f"梯度**，等于白挂一层参数。要么关掉 n_mtp_depths，"
+                f"要么给一个正的权重。"
+            )
+
     def recompute(self) -> "ModelConfig":
         """修改主字段后重新推导派生字段（消融实验专用）。
 
@@ -632,6 +662,7 @@ def apply_rope(
     # 广播到 (1, 1, seq_len, head_dim)
     cos = cos.unsqueeze(0).unsqueeze(0)
     sin = sin.unsqueeze(0).unsqueeze(0)
+
     q_out = q * cos + rotate_half(q) * sin
     k_out = k * cos + rotate_half(k) * sin
     return q_out, k_out
@@ -1727,6 +1758,66 @@ class TransformerBlock(nn.Module):
         return x, new_cache
 
 
+# ================================================================ 多 token 预测
+class MTPModule(nn.Module):
+    """多 token 预测的一个「深度」（DeepSeek-V3，2024）。
+
+    ## 它预测的是哪个 token
+
+    主干在位置 ``i`` 的隐状态 ``h_i^0`` 只被要求预测 ``t_{i+1}``。
+    深度 1 额外吃进 ``t_{i+1}`` 的 embedding，去预测 ``t_{i+2}``；
+    深度 2 吃进 ``t_{i+2}``，去预测 ``t_{i+3}`` —— 每加一个深度，
+    预测视野就往后推一个 token。
+
+        h'_i = M_k[ RMSNorm(h_i^{k-1}) ; RMSNorm(Emb(t_{i+k})) ]
+        h_i^k = TRM_k(h'_i)
+        p_{i+k+1} = OutHead(h_i^k)
+
+    ## 三个容易忽略的设计点
+
+    1. **拼接前两边都要归一化**。隐状态的尺度与 embedding 的尺度不同，
+       直接 ``cat`` 会让投影层的输入分布随深度漂移。
+    2. **输出头与主干共享**（``lm_head``）。DeepSeek-V3 明确共享，
+       既省参数又让 MTP 的梯度直接作用在输出头上。
+    3. 深度 k 的模块**自己带一层 transformer block**（含独立注意力），
+       不是复用一个线性层 —— 这正是「参数比主干小得多但又不平凡」的原因。
+       本实现直接复用 ``TransformerBlock``，于是 MoE / QK-Norm / MLA
+       等开关会自动跟着主干走，不会出现「主干改了、MTP 没改」的分叉。
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        d = cfg.d_model
+        self.cfg = cfg
+        # 两路各自归一化后再拼接（见上文第 1 点）
+        self.norm_h = build_norm(cfg)
+        self.norm_e = build_norm(cfg)
+        # 2d → d：把「上一深度的隐状态」与「下一个 token 的 embedding」融合
+        self.proj = nn.Linear(2 * d, d, bias=cfg.use_bias)
+        self.block = TransformerBlock(cfg)
+        # 输出前的归一化。与主干共享 lm_head，所以这里必须与主干的
+        # norm_f 做同样的事，否则两个头看到的输入分布不一致。
+        self.norm_out = build_norm(cfg)
+
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        token_emb: torch.Tensor,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+        alibi_bias: torch.Tensor | None = None,
+        kv_cache: tuple | None = None,
+        use_cache: bool = False,
+    ) -> tuple[torch.Tensor, tuple | None]:
+        x = self.proj(torch.cat([self.norm_h(hidden), self.norm_e(token_emb)],
+                                dim=-1))
+        h, new_cache = self.block(x, cos, sin, alibi_bias, kv_cache, use_cache)
+        return h, new_cache
+
+    def logits(self, h: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
+        return lm_head(self.norm_out(h))
+
+
 # ================================================================ 完整模型
 class Transformer(nn.Module):
     """完整的 Transformer 语言模型（从零实现）。"""
@@ -1771,6 +1862,12 @@ class Transformer(nn.Module):
         if cfg.tie_embeddings:
             self.lm_head.weight = self.embed_tokens.weight
 
+        # 多 token 预测的额外深度。共享 lm_head（不额外增加输出头参数），
+        # 因此参数量增量只有「投影 + 每深度一层 block」。
+        self.mtp = nn.ModuleList(
+            [MTPModule(cfg) for _ in range(cfg.n_mtp_depths)]
+        )
+
         self.apply(self._init_weights)
         # 残差路径的缩放初始化：按层数缩放输出投影，稳定深层训练
         self._scale_residual_init()
@@ -1813,6 +1910,27 @@ class Transformer(nn.Module):
                     )
             else:
                 nn.init.normal_(ffn.down_proj.weight, mean=0.0, std=0.02 * scale)
+
+        # MTP 的每个深度也是一层完整的 block，残差分支同样要缩放。
+        # 不缩的话，MTP 深度的残差尺度是主干的 sqrt(2*n_layers) 倍 ——
+        # 而 MTP 的 loss 权重只有 0.1，于是它会安静地发散，
+        # 表现为「主干 loss 正常、MTP loss 是 nan」，很容易被忽略。
+        for module in self.mtp:
+            self._scale_block(module.block, scale)
+
+    @staticmethod
+    def _scale_block(block: "TransformerBlock", scale: float) -> None:
+        nn.init.normal_(block.attn.o_proj.weight, mean=0.0, std=0.02 * scale)
+        ffn = block.ffn
+        if isinstance(ffn, MoEFFN):
+            for expert in ffn.experts:
+                nn.init.normal_(expert.down_proj.weight, mean=0.0,
+                                std=0.02 * scale)
+            if ffn.shared_expert is not None:
+                nn.init.normal_(ffn.shared_expert.down_proj.weight, mean=0.0,
+                                std=0.02 * scale)
+        else:
+            nn.init.normal_(ffn.down_proj.weight, mean=0.0, std=0.02 * scale)
 
     def forward(
         self,
@@ -1924,8 +2042,9 @@ class Transformer(nn.Module):
 
         x = self.norm_f(x)
         logits = self.lm_head(x)
-
         loss = None
+        mtp_loss = None
+        mtp_losses: list[torch.Tensor] = []
         if targets is not None:
             # 交叉熵：展平后计算，ignore_index=-100 用于 mask padding
             loss = F.cross_entropy(
@@ -1933,8 +2052,77 @@ class Transformer(nn.Module):
                 targets.reshape(-1),
                 ignore_index=-100,
             )
+            if self.mtp and not (kv_caches or use_cache):
+                mtp_losses = self._mtp_losses(x, input_ids, targets, cos, sin,
+                                              alibi_bias)
+                if mtp_losses:
+                    mtp_loss = torch.stack(mtp_losses).mean()
+                    loss = loss + self.cfg.mtp_loss_weight * mtp_loss
 
-        return {"logits": logits, "loss": loss, "kv_caches": new_caches}
+        return {"logits": logits, "loss": loss, "kv_caches": new_caches,
+                "mtp_loss": mtp_loss, "mtp_losses": mtp_losses}
+
+    def _mtp_losses(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        alibi_bias: torch.Tensor | None,
+    ) -> list[torch.Tensor]:
+        """逐深度的 MTP 交叉熵。
+
+        ## 每个深度的有效位置数少一个
+
+        深度 ``k`` 在位置 ``i`` 上需要 ``t_{i+k}``，因此有效范围是
+        ``i ∈ [0, s−k)``。而深度 ``k`` 的隐状态又只在更短的范围内算过，
+        于是循环里每加一个深度就把长度减一：
+
+            深度 1：L = s−1，吃 input_ids[:, 1:s]，目标 targets[:, 1:s]
+            深度 2：L = s−2，吃 input_ids[:, 2:s]，目标 targets[:, 2:s]
+
+        注意 ``targets`` 已经是右移一位的标签（``targets[j] = input[j+1]``），
+        所以深度 1 的 ``targets[:, 1:s][i] = y[i+1] = t_{i+2}``，
+        正好是它该预测的那个 token。
+
+        ## 为什么用 input_ids 而不是 targets 取下一 token 的 embedding
+
+        ``t_{i+k}`` 是**输入侧**的 token。用 ``targets`` 去取会错位一位，
+        而且错得"看起来能跑"：loss 照样下降，只是 MTP 学的是另一个任务。
+        这里显式从 ``input_ids`` 切片，并在测试里用手工复算对齐。
+        """
+        losses: list[torch.Tensor] = []
+        s = input_ids.size(1)
+        prev = hidden
+        L = s
+        for k, module in enumerate(self.mtp, start=1):
+            L -= 1
+            if L <= 0:
+                # 序列太短，这一深度没有有效位置。必须 break 而不是硬算：
+                # 零长度切片会让 cross_entropy 得到 nan（除以 0），
+                # 而 nan 会污染整个 loss、把之前所有正常的梯度变成 nan。
+                break
+            prev = prev[:, :L]
+            tok = self.embed_tokens(input_ids[:, k:k + L])
+            # RoPE 的 cos/sin 形状是 **(seq_len, head_dim)** —— 由 rope 直接返回，
+            # 没有 batch 维。所以切片是第一维，不能写 cos[:, :L]（那会切到
+            # head_dim 上去，得到的仍是 (seq_len, L)，报错信息却指向序列长度，
+            # 极易误判）。每个深度的有效长度比上一深度少 1，必须切；
+            # apply_rope 刻意校验长度，因此这里切错会显式失败而不是静默错位。
+            # 切掉的是**末尾**那一位，位置语义仍从 0 开始，与 prev 对齐。
+            c_k = cos[:L] if cos is not None else None
+            s_k = sin[:L] if sin is not None else None
+            a_k = (alibi_bias[..., :L, :L] if alibi_bias is not None else None)
+            h_k, _ = module(prev, tok, c_k, s_k, a_k)
+            lg = module.logits(h_k, self.lm_head)
+            losses.append(F.cross_entropy(
+                lg.reshape(-1, lg.size(-1)),
+                targets[:, k:k + L].reshape(-1),
+                ignore_index=-100,
+            ))
+            prev = h_k
+        return losses
 
     # ------------------------------------------------------------ 工具
     def n_params(self, exclude_embeddings: bool = False) -> int:
@@ -1956,18 +2144,25 @@ class Transformer(nn.Module):
         ffn = sum(count(l.ffn) for l in self.layers)
         norms = sum(count(l.norm1) + count(l.norm2) for l in self.layers) + count(self.norm_f)
         head = 0 if self.cfg.tie_embeddings else self.lm_head.weight.numel()
+        mtp = sum(count(m) for m in self.mtp)
 
-        total = embed + attn + ffn + norms + head
+        total = embed + attn + ffn + norms + head + mtp
         out = {
             "embedding": embed,
             "attention": attn,
             "ffn": ffn,
             "norms": norms,
             "lm_head": head,
+            "mtp": mtp,
             "total": total,
             "embedding_ratio": embed / total if total else 0.0,
             "ffn_ratio": ffn / total if total else 0.0,
         }
+        if mtp:
+            # MTP 是**额外**参数，不参与主干的单 token 前向，
+            # 所以它的开销只出现在训练与自草稿推理上。
+            out["mtp_ratio"] = mtp / total if total else 0.0
+            out["trunk_total"] = total - mtp
 
         if self.cfg.ffn_type == "moe":
             # MoE 最有意义的三个量：总参数、**每 token 实际激活**的参数、
