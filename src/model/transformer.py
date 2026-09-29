@@ -654,22 +654,42 @@ class MLAttention(nn.Module):
 
         # ---- KV 低秩压缩那一路
         self.w_dkv = nn.Linear(d, self.rank, bias=bias)
+        # c_kv 之后、上投影之前有一层 RMSNorm（DeepSeek-V2 的 kv_a_layernorm）。
+        #
+        # 它不是可有可无的装饰。低秩潜向量的尺度直接决定两个上投影的
+        # 输入分布；实测这一层使 c_kv 的 std 恒为 1.0，**与 W_dkv 的
+        # 初始化无关**（RMSNorm 兜底）。少了它，c_kv 的尺度会随初始化
+        # 与训练漂移，而上投影又把它放大到 h 份。
+        #
+        # 注意：cache 里存的是 **norm 之后**的 c_kv，因此历史位置不需要
+        # 重新归一化 —— 这也是它能省显存的前提之一。
+        self.kv_a_layernorm = RMSNorm(self.rank)
         self.w_uk = nn.Linear(self.rank, self.n_heads * self.nope_dim, bias=bias)
         self.w_uv = nn.Linear(self.rank, self.n_heads * self.v_head_dim, bias=bias)
-        # 解耦 RoPE：单头输出
+        # 解耦 RoPE：单头输出，且**不过**上面那层 norm
         self.w_kr = nn.Linear(d, self.rope_dim, bias=bias)
 
         # ---- Query 那一路（低秩压缩是可选的）
         if self.q_lora_rank:
             self.w_dq: nn.Linear | None = nn.Linear(d, self.q_lora_rank, bias=bias)
+            # 与 kv_a_layernorm 对称；DeepSeek-V2 在 q 侧同样有这一层
+            self.q_a_layernorm: nn.Module | None = RMSNorm(self.q_lora_rank)
             self.w_q = nn.Linear(self.q_lora_rank,
                                  self.n_heads * self.head_dim, bias=bias)
         else:
             self.w_dq = None
+            self.q_a_layernorm = None
             self.w_q = nn.Linear(d, self.n_heads * self.head_dim, bias=bias)
 
         self.o_proj = nn.Linear(self.n_heads * self.v_head_dim, d, bias=bias)
         self.dropout = cfg.dropout
+
+        # 权重吸收后的推理权重（None = 未启用）。
+        # 用 register_buffer 而不是普通属性：这样 .to(device) / .to(dtype)
+        # 会自动把它们带上，不会出现「模型搬到 GPU 了但吸收权重还在 CPU」。
+        # persistent=False —— 它们是纯推理期的派生量，不该进 state_dict。
+        self.register_buffer("_abs_a", None, persistent=False)
+        self.register_buffer("_abs_b", None, persistent=False)
 
     def forward(
         self,
@@ -691,8 +711,16 @@ class MLAttention(nn.Module):
         """
         b, seq_len, _ = x.shape
 
+        # 权重吸收模式（推理优化）：数学等价，走独立实现
+        if self._abs_a is not None:
+            return self._forward_absorbed(x, cos, sin, alibi_bias,
+                                          kv_cache, use_cache)
+
         # ---- Query：拆成 nope / rope 两段，只有 rope 段参与旋转
-        q_in = self.w_dq(x) if self.w_dq is not None else x
+        if self.w_dq is not None:
+            q_in = self.q_a_layernorm(self.w_dq(x))
+        else:
+            q_in = x
         q = self.w_q(q_in).view(b, seq_len, self.n_heads, self.head_dim)
         q = q.transpose(1, 2)                                  # (b, h, s, hd)
         q_nope, q_rope = q.split([self.nope_dim, self.rope_dim], dim=-1)
@@ -715,7 +743,7 @@ class MLAttention(nn.Module):
         q = torch.cat([q_nope, q_rope], dim=-1)
 
         # ---- 与 cache 拼接
-        c_new = self.w_dkv(x)                                  # (b, s, rank)
+        c_new = self.kv_a_layernorm(self.w_dkv(x))             # (b, s, rank)
         if kv_cache is not None:
             past_c, past_kr = kv_cache
             c_kv = torch.cat([past_c, c_new], dim=1)           # (b, total, rank)
@@ -757,6 +785,154 @@ class MLAttention(nn.Module):
         out = torch.matmul(attn, v)                            # (b, h, s, v_head_dim)
         out = out.transpose(1, 2).contiguous().view(b, seq_len, -1)
         return self.o_proj(out), new_cache
+
+    # ------------------------------------------------------------ 权重吸收
+    #
+    # 下面三个方法实现 DeepSeek-V2 论文里的 inference 优化。它们**不改变
+    # 模型表达力**，只改变矩阵乘法的结合顺序 —— 因此判据很硬：
+    # 吸收路径与朴素路径的输出必须逐元素一致（见 tests/test_mla.py）。
+    def prepare_absorbed(self) -> None:
+        """预计算「权重吸收」后的推理权重。
+
+        ## 要消掉的是哪一步
+
+        朴素 MLA 在增量解码时会对**全部历史位置**做上投影：
+
+            k_nope = c_kv @ W_ukᵀ    O(past × rank × h × nope)
+            v      = c_kv @ W_uvᵀ    O(past × rank × h × v_dim)
+
+        而这一步的注意力本身只有 O(past × h × head_dim)。
+        两者比值约 `(rank × nope) / head_dim` —— 在本项目配置下是 16 倍，
+        也就是说**上投影比注意力本身贵一个量级**，而它纯粹是重复计算：
+        历史位置的 c_kv 每个解码步都要被重新投影一次。
+
+        ## 怎么消掉
+
+        k_nope 与 v 都只是 c_kv 的线性函数，而 c_kv 出现在
+        `q @ kᵀ` 与 `attn @ v` 里。把线性映射换个结合顺序即可：
+
+            q_nope @ k_nopeᵀ = (x @ W_q_nopeᵀ) @ (c @ W_ukᵀ)ᵀ
+                             = x @ (W_q_nopeᵀ @ W_uk) @ cᵀ
+                             = (x @ A) @ cᵀ,        A = W_q_nopeᵀ @ W_uk
+
+            attn @ v = attn @ (c @ W_uvᵀ)
+                     = (attn @ c) @ W_uvᵀ
+
+        于是 k_nope 与 v **根本不必显式算出来**：A 吸收进 query 侧，
+        `B = W_o @ W_uv` 吸收进输出侧（于是连 o_proj 也一起省了）。
+
+        ## 前提与代价
+
+        - 训练仍走朴素路径：梯度流与参数化保持不变，吸收只服务推理。
+        - query 侧由 (h, nope) 变成 (h, rank) 的中间张量。本项目
+          rank > nope，所以 query 侧略增；换来的是消掉 O(past) 那一项。
+        - **带 query 低秩压缩（q_lora_rank）时不支持**：此时 x 不直接
+          进 w_q，A 需要作用在 w_dq 之后，推导不同，本实现直接报错
+          而不是静默退化。
+        """
+        if self._abs_a is not None:
+            return
+        if self.w_dq is not None:
+            raise NotImplementedError(
+                "带 query 低秩压缩（q_lora_rank）时权重吸收需要额外推导"
+                "（A 必须作用在 w_dq 之后），本实现暂不支持。"
+                "请把 q_lora_rank 置 None，或改用朴素前向。"
+            )
+        h, d = self.n_heads, self.cfg.d_model
+        with torch.no_grad():
+            # Linear 层权重是 (out_features, in_features)，前向为 y = x @ Wᵀ。
+            # ---- A_h = W_q_nope_hᵀ @ W_uk_h      → (h, d, rank)
+            w_q = self.w_q.weight.detach().view(h, self.head_dim, d)
+            w_q_nope = w_q[:, :self.nope_dim, :]                 # (h, nope, d)
+            w_uk = self.w_uk.weight.detach().view(h, self.nope_dim, self.rank)
+            a = torch.einsum("hnd,hnr->hdr", w_q_nope, w_uk)
+
+            # ---- B_h = W_o_h @ W_uv_h            → (h, d, rank)
+            #
+            # 拆分顺序是个坑：o_proj.weight 形状是 (d, h*v_head_dim)，
+            # 第 0 维是输出维，head 维在**第 1 维内部**。因此必须
+            # view(d, h, v) 再 permute 成 (h, d, v)。
+            # 直接 view(h, d, v) 会按错误顺序切内存 —— 实测输出差异 0.24，
+            # 而且不会报任何错（形状全都对得上）。
+            w_o = (self.o_proj.weight.detach()
+                   .view(d, h, self.v_head_dim).permute(1, 0, 2))
+            w_uv = self.w_uv.weight.detach().view(h, self.v_head_dim, self.rank)
+            b = torch.einsum("hdv,hvr->hdr", w_o, w_uv)
+
+        self._abs_a = a.contiguous()
+        self._abs_b = b.contiguous()
+
+    def release_absorbed(self) -> None:
+        """丢弃吸收权重，回到朴素前向。"""
+        self._abs_a = None
+        self._abs_b = None
+
+    @property
+    def absorbed(self) -> bool:
+        """是否处于权重吸收模式。"""
+        return self._abs_a is not None
+
+    def _forward_absorbed(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        alibi_bias: torch.Tensor | None,
+        kv_cache: tuple | None,
+        use_cache: bool,
+    ) -> tuple[torch.Tensor, tuple | None]:
+        """权重吸收路径的前向（与 `forward` 数学等价）。
+
+        注意这里**不再调用 o_proj** —— 它已经被吸收进 `_abs_b`。
+        """
+        assert self._abs_a is not None and self._abs_b is not None
+        a_mat, b_mat = self._abs_a, self._abs_b
+        b, seq_len, _ = x.shape
+
+        # ---- 只有 rope 那一段需要真实算（它要参与旋转）
+        q = self.w_q(x).view(b, seq_len, self.n_heads, self.head_dim)
+        q = q.transpose(1, 2)
+        _q_nope, q_rope = q.split([self.nope_dim, self.rope_dim], dim=-1)
+        k_rope = self.w_kr(x).view(b, seq_len, 1, self.rope_dim).transpose(1, 2)
+        if cos is not None and sin is not None:
+            q_rope, k_rope = apply_rope(q_rope, k_rope, cos, sin)
+
+        # ---- 潜向量（与朴素路径完全相同的 cache 逻辑）
+        c_new = self.kv_a_layernorm(self.w_dkv(x))
+        if kv_cache is not None:
+            past_c, past_kr = kv_cache
+            c_kv = torch.cat([past_c, c_new], dim=1)
+            k_rope = torch.cat([past_kr, k_rope], dim=2)
+        else:
+            c_kv = c_new
+        total_len = c_kv.shape[1]
+        new_cache = (c_kv, k_rope) if use_cache else None
+
+        # ---- 吸收后的 query：(b, h, s, rank)，**不经过 past 维**
+        q_abs = torch.einsum("bsd,hdr->bhsr", x, a_mat)
+        # nope 部分分数：直接拿 q_abs 与共享潜向量 c_kv 作用
+        scores = torch.einsum("bhsr,btr->bhst", q_abs, c_kv)
+        # rope 部分分数：k_rope 是单头，去掉那一维
+        scores = scores + torch.einsum("bhsr,btr->bhst", q_rope, k_rope[:, 0])
+
+        scale = 1.0 / math.sqrt(self.nope_dim + self.rope_dim)
+        scores = scores * scale
+        if alibi_bias is not None:
+            scores = scores + alibi_bias.unsqueeze(0)
+        if seq_len > 1 or kv_cache is None:
+            causal = torch.ones(seq_len, total_len, device=x.device,
+                                dtype=torch.bool)
+            causal = torch.tril(causal, diagonal=total_len - seq_len)
+            scores = scores.masked_fill(~causal, float("-inf"))
+
+        attn = F.softmax(scores, dim=-1, dtype=torch.float32).to(x.dtype)
+        if self.dropout > 0 and self.training:
+            attn = F.dropout(attn, p=self.dropout)
+
+        # ---- attn 先与 c_kv 作用（rank 维），再由 B 回到 d_model
+        out_abs = torch.einsum("bhst,btr->bhsr", attn, c_kv)
+        y = torch.einsum("bhsr,hdr->bsd", out_abs, b_mat)
+        return y, new_cache
 
     @staticmethod
     def cache_seq_len(cache: tuple) -> int:

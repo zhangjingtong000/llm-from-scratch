@@ -146,7 +146,7 @@ def test_mla_incremental_matches_full() -> None:
         f"形状不一致: {inc_logits.shape} vs {full_logits.shape}"
 
     diff = (full_logits - inc_logits).abs().max().item()
-    assert diff < 1e-4, f"MLA 增量解码与全序列前向不一致，最大差异 {diff}"
+    assert diff < 1e-5, f"MLA 增量解码与全序列前向不一致，最大差异 {diff}"
     print(f"  [PASS] MLA 增量一致性: 最大差异 {diff:.2e}")
 
 
@@ -176,7 +176,7 @@ def test_mla_negative_control() -> None:
         f"说明这个测试测不出「cache 失效」，检测能力不足"
     )
     print(f"  [PASS] 阴性对照: 丢历史后最大差异 {diff:.2f} "
-          f"（远大于一致性阈值 1e-4）")
+          f"（远大于一致性阈值 1e-5）")
 
 
 def test_mla_param_and_cache_parity_vs_gqa() -> None:
@@ -307,6 +307,135 @@ def test_mlattention_direct() -> None:
     assert head_dim == cfg.d_model // cfg.n_heads
 
 
+# ============================================================ 权重吸收
+def _prepare_all(model: Transformer) -> None:
+    for layer in model.layers:
+        layer.attn.prepare_absorbed()
+
+
+def test_mla_absorbed_matches_naive() -> None:
+    """权重吸收路径必须与朴素路径输出一致。
+
+    吸收只改矩阵乘法的**结合顺序**，不改变任何数学结果。
+    因此这是该优化唯一的正确性依据 —— 若不一致，说明推导写错了。
+    """
+    torch.manual_seed(3)
+    cfg = _mla_tiny(vocab_size=500)
+    model = Transformer(cfg)
+    model.eval()
+    ids = torch.randint(0, 500, (1, 11))
+
+    with torch.no_grad():
+        naive = model(ids)["logits"]
+
+    _prepare_all(model)
+    assert model.layers[0].attn.absorbed, "prepare_absorbed 未生效"
+
+    with torch.no_grad():
+        absorbed = model(ids)["logits"]
+
+    diff = (naive - absorbed).abs().max().item()
+    assert diff < 1e-5, f"吸收路径与朴素路径不一致，最大差异 {diff}"
+    print(f"  [PASS] 权重吸收一致性（全序列）: 最大差异 {diff:.2e}")
+
+
+def test_mla_absorbed_incremental() -> None:
+    """吸收模式下的增量解码也要与朴素全序列前向一致。
+
+    这条比上一条更严：吸收后 cache 仍在用，且解码时 q_abs 只看当前 token，
+    如果 A 的推导或 cache 拼接有错，这里会暴露。
+    """
+    torch.manual_seed(4)
+    cfg = _mla_tiny(vocab_size=500)
+    model = Transformer(cfg)
+    model.eval()
+    ids = torch.randint(0, 500, (1, 12))
+    prefill = 5
+
+    with torch.no_grad():
+        full = model(ids)["logits"]
+
+    _prepare_all(model)
+    with torch.no_grad():
+        out = model(ids[:, :prefill], use_cache=True, offset=0)
+        caches = out["kv_caches"]
+        parts = [out["logits"]]
+        for t in range(prefill, ids.shape[1]):
+            out = model(ids[:, t:t + 1], kv_caches=caches, use_cache=True,
+                        offset=t)
+            caches = out["kv_caches"]
+            parts.append(out["logits"])
+    inc = torch.cat(parts, dim=1)
+
+    diff = (full - inc).abs().max().item()
+    assert diff < 1e-5, f"吸收模式增量解码不一致，最大差异 {diff}"
+    print(f"  [PASS] 权重吸收一致性（增量解码）: 最大差异 {diff:.2e}")
+
+
+def test_mla_absorbed_negative_control() -> None:
+    """阴性对照：扰动吸收权重后**必须**检测出不一致。
+
+    没有这条，"一致性通过"可能只是因为测试根本没走到吸收路径
+    （例如 absorbed 标志没生效、或走了缓存）。
+    """
+    torch.manual_seed(3)
+    cfg = _mla_tiny(vocab_size=500)
+    model = Transformer(cfg)
+    model.eval()
+    ids = torch.randint(0, 500, (1, 9))
+
+    with torch.no_grad():
+        naive = model(ids)["logits"]
+
+    _prepare_all(model)
+    with torch.no_grad():
+        good = model(ids)["logits"]
+    good_diff = (naive - good).abs().max().item()
+
+    # 把第一层的吸收矩阵 A 放大 10%
+    with torch.no_grad():
+        model.layers[0].attn._abs_a.mul_(1.1)
+        bad = model(ids)["logits"]
+    bad_diff = (naive - bad).abs().max().item()
+
+    assert bad_diff > max(10 * good_diff, 1e-3), (
+        f"扰动吸收权重后输出几乎没变（扰动前 {good_diff:.2e}，"
+        f"扰动后 {bad_diff:.2e}）—— 说明一致性测试没有真的覆盖吸收路径"
+    )
+    print(f"  [PASS] 吸收路径阴性对照: 未扰动 {good_diff:.2e} → "
+          f"扰动后 {bad_diff:.2e}（放大 {bad_diff / max(good_diff, 1e-12):.0f}×）")
+
+
+def test_mla_absorb_rejects_q_lora() -> None:
+    """带 q_lora_rank 时必须明确报错，而不是静默算出错误结果。"""
+    cfg = _mla_tiny(q_lora_rank=64, vocab_size=200)
+    model = Transformer(cfg)
+    with pytest.raises(NotImplementedError, match="q_lora_rank"):
+        model.layers[0].attn.prepare_absorbed()
+    print("  [PASS] q_lora_rank 下的权重吸收被明确拒绝")
+
+
+def test_mla_release_absorbed() -> None:
+    """release 之后回到朴素路径，且输出与最初一致。"""
+    torch.manual_seed(5)
+    cfg = _mla_tiny(vocab_size=300)
+    model = Transformer(cfg)
+    model.eval()
+    ids = torch.randint(0, 300, (1, 6))
+
+    with torch.no_grad():
+        ref = model(ids)["logits"]
+    _prepare_all(model)
+    assert model.layers[0].attn.absorbed
+    _release = [layer.attn.release_absorbed() for layer in model.layers]
+    assert not model.layers[0].attn.absorbed, "release 未生效"
+    with torch.no_grad():
+        back = model(ids)["logits"]
+    diff = (ref - back).abs().max().item()
+    assert diff < 1e-6, f"释放吸收权重后输出改变了 {diff}"
+    print(f"  [PASS] release_absorbed 回到朴素路径: 差异 {diff:.2e}")
+
+
 if __name__ == "__main__":
     test_mla_forward_shapes()
     test_mla_cache_layout()
@@ -317,4 +446,9 @@ if __name__ == "__main__":
     test_mla_rope_dim_validation()
     test_mla_gradient_flow()
     test_mlattention_direct()
+    test_mla_absorbed_matches_naive()
+    test_mla_absorbed_incremental()
+    test_mla_absorbed_negative_control()
+    test_mla_absorb_rejects_q_lora()
+    test_mla_release_absorbed()
     print("\n全部 MLA 测试通过")
