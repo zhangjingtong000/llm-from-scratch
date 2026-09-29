@@ -215,7 +215,7 @@ class SpeculativeDecoder:
         self,
         target: Transformer,
         drafter: Transformer,
-        device: str | torch.device = "cpu",
+        device: str | torch.device | None = None,
         eos_id: int | None = None,
     ) -> None:
         if target.cfg.vocab_size != drafter.cfg.vocab_size:
@@ -227,6 +227,11 @@ class SpeculativeDecoder:
             )
         self.target = target
         self.drafter = drafter
+        # device 默认从目标模型推断（理由同 target_only_generate）：
+        # 写死 "cpu" 会让"忘了传 device"变成一个发生在 embedding 处的
+        # 设备不匹配错误，排查时很难联想到是构造函数的默认值。
+        if device is None:
+            device = next(target.parameters()).device
         self.device = torch.device(device)
         self.eos_id = eos_id
         self.target.eval()
@@ -502,7 +507,7 @@ def target_only_generate(
     top_p: float | None = None,
     generator: torch.Generator | None = None,
     eos_id: int | None = None,
-    device: str | torch.device = "cpu",
+    device: str | torch.device | None = None,
 ) -> tuple[torch.Tensor, dict]:
     """不使用推测解码的基线（带 KV cache），用于逐位对照与计时。
 
@@ -510,8 +515,21 @@ def target_only_generate(
     eos 处理）与本模块不同，用它当基线会把"两个函数的差异"混进
     "推测解码的差异"里。这里保持与 ``SpeculativeDecoder.generate``
     **逐行对应**，只去掉草稿与验证。
+
+    ## ``device`` 默认从模型推断，而不是写死 "cpu"
+
+    初版默认 ``"cpu"``，于是调用方必须记得显式传 —— 忘了就会
+    ``input_ids.to("cpu")``，而模型在 cuda 上，最终在 embedding 的
+    index_select 处抛 "Expected all tensors to be on the same device"。
+    **报错指向 embedding，而根因在函数签名**。
+
+    对 GRPO/DPO 那类"只在单卡上跑"的脚本，写死 cpu 的默认值还能凑合；
+    但一个用于**对照测量**的基线函数，默认值必须与真实使用场景一致。
+    这里改成从模型参数推断设备，``device`` 仅在需要强制指定时才传。
     """
     model.eval()
+    if device is None:
+        device = next(model.parameters()).device
     device = torch.device(device)
     tokens = input_ids.to(device)
     greedy = temperature is None or float(temperature) <= 0.0
