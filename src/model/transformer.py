@@ -188,8 +188,42 @@ class ModelConfig:
     # 路由加权前的缩放系数。DeepSeek-V3 用到，用于控制路由权重的量级
     route_scale: float = 1.0
 
-    # ---- 残差流的精度模式（用于半精度训练的显存/速度对照）
+    # ---- QK-Norm（Qwen3 / Gemma2 等 2025 年模型的标配）
     #
+    # ## 它解决什么
+    #
+    # 注意力 logits 是 ``q·k / sqrt(d)``。q 与 k 的范数会随训练增长，
+    # 于是 logits 的幅度也增长，softmax 越来越尖锐 —— 极端情况下
+    # 注意力分布塌缩成一个 one-hot，梯度几乎消失（"attention entropy
+    # collapse"）。层数越多、学习率越大、训练越久，这个倾向越明显。
+    #
+    # QK-Norm 的做法很直接：**在 RoPE 之前**对每个 head 的 q 和 k
+    # 各做一次 RMSNorm，把它们的尺度钉死。这样 logits 的幅度主要由
+    # 方向（余弦相似度）决定，而不是被范数增长带飞。
+    #
+    # ## 几个实现细节
+    #
+    #   - 归一化是 **per-head、在 head_dim 上**做的，不是在整个 d_model 上
+    #   - 顺序是 **norm → RoPE**（RoPE 是旋转，不改变范数，先做 norm 更自然；
+    #     Qwen3 也是这个顺序）
+    #   - v **不**做归一化
+    #   - GQA 下 k_norm 作用在**每个 KV 头**上，且在 repeat_interleave 之前
+    #   - Norm 的参数初始化为 1，因此开启 QK-Norm 会**改变**训练初期的
+    #     注意力尺度（它不是"等价变换"），loss 曲线会有可见差异
+    #
+    # ## 为什么不支持 MLA
+    #
+    # MLA 的 q/k 各自是「nope 段 + rope 段」的拼接，两段语义不同：
+    # 对整条拼接向量做一次 RMSNorm 并不是 QK-Norm 的原意，
+    # 分段各做一次则是没有依据的自创。DeepSeek 全系也确实不用 QK-Norm
+    # （它用 ``kv_a_layernorm`` 压潜向量，是另一个位置的归一化）。
+    #
+    # 与其实现一个说不清语义的组合，不如**显式拒绝**：
+    # 否则配置写了 ``qk_norm=True``、行为上却什么都不做，
+    # 实验会得出"QK-Norm 无影响"的假结论 —— 这正是 SF-31 那一类失效。
+    qk_norm: bool = False
+
+    # ---- 残差流的精度模式（用于半精度训练的显存/速度对照）
     #   "fp32"    保持既有行为：``nn.Embedding`` 的输出不被 autocast 降精度，
     #             于是残差流从头到尾都是 fp32，autocast 只覆盖 Linear/attention
     #             等算子**内部**。fp32 残差流更稳，但激活显存翻倍、
@@ -409,6 +443,16 @@ class ModelConfig:
             raise ValueError(
                 f"未知 residual_dtype: '{self.residual_dtype}'，"
                 f"可选 fp32 | compute"
+            )
+
+        if self.qk_norm and self.attention_type == "mla":
+            raise ValueError(
+                "QK-Norm 暂不支持 MLA：MLA 的 q/k 是「nope 段 + rope 段」"
+                "的拼接，两段语义不同，对整条向量做一次 RMSNorm 并非 "
+                "QK-Norm 的原意。DeepSeek 全系也不用 QK-Norm"
+                "（它在 kv_a_layernorm 处归一化潜向量）。"
+                "若确实需要，请显式实现分段归一化并补测试，"
+                "而不是让这个开关静默失效。"
             )
 
     def recompute(self) -> "ModelConfig":
@@ -684,6 +728,18 @@ class Attention(nn.Module):
         )
         self.dropout = cfg.dropout
 
+        # ---- QK-Norm（见 ModelConfig.qk_norm）
+        self.qk_norm = cfg.qk_norm
+        if cfg.qk_norm:
+            # per-head 归一化：维度是 head_dim，不是 d_model
+            self.q_norm = RMSNorm(self.head_dim)
+            self.k_norm = RMSNorm(self.head_dim)
+
+        # ---- 注意力诊断（默认关闭，开启后每步多两次规约）
+        self.collect_stats = False
+        self.last_logit_absmax: float = 0.0
+        self.last_entropy_norm: float = 1.0
+
     def forward(
         self,
         x: torch.Tensor,
@@ -707,6 +763,13 @@ class Attention(nn.Module):
         q = self.q_proj(x).view(b, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(b, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(b, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        # QK-Norm：在 RoPE **之前**把每个 head 的 q/k 尺度钉死。
+        # 顺序不能颠倒 —— RoPE 是旋转，保持范数不变，所以先 norm 后旋转
+        # 与 Qwen3 一致；反过来则 norm 会把旋转后的模长也一起改掉。
+        if self.qk_norm:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
 
         # 应用 RoPE（在 KV 拼接之前，位置索引需考虑 cache 偏移）
         if cos is not None and sin is not None:
@@ -738,6 +801,14 @@ class Attention(nn.Module):
             # 广播到 (batch, n_heads, seq_len, total_len)
             attn = attn + alibi_bias.unsqueeze(0)
 
+        # 诊断必须在**加因果掩码之前**取绝对值最大值：
+        # 掩码写入的是 -inf，之后 ``.abs().max()`` 恒为 inf，指标就废了。
+        # 这类"指标永远是 inf、但没人注意"的写法属于典型的静默失效。
+        logit_absmax = None
+        if self.collect_stats:
+            with torch.no_grad():
+                logit_absmax = attn.detach().abs().max()
+
         # 因果掩码
         if seq_len > 1 or kv_cache is None:
             causal = torch.ones(seq_len, total_len, device=x.device, dtype=torch.bool)
@@ -748,6 +819,23 @@ class Attention(nn.Module):
         if self.dropout > 0 and self.training:
             attn = F.dropout(attn, p=self.dropout)
 
+        # ---- 注意力诊断：logits 幅度与注意力分布的尖锐程度
+        #
+        # 这是 QK-Norm 的**效果指标**，也是在没有 QK-Norm 时发现
+        # 「注意力正在塌缩」的手段。默认关闭：开启后每步多一次
+        # ``.max()`` 与一次熵计算，都会引起 GPU→CPU 同步，拖慢训练。
+        #
+        # 归一化熵 = H(p) / log(total_len)，1 = 均匀分布，0 = one-hot。
+        # 塌缩表现为「熵持续下降、logits 幅度持续上升」，二者互为因果。
+        if self.collect_stats:
+            with torch.no_grad():
+                if logit_absmax is not None:
+                    self.last_logit_absmax = float(logit_absmax)
+                p = attn.float().clamp_min(1e-12)
+                ent = -(p * p.log()).sum(dim=-1)          # (b, h, s)
+                denom = math.log(max(total_len, 2))
+                self.last_entropy_norm = float((ent / denom).mean())
+
         out = torch.matmul(attn, v)                       # (b, n_heads, seq, hd)
         out = out.transpose(1, 2).contiguous().view(b, seq_len, -1)
         return self.o_proj(out), new_cache
@@ -756,6 +844,35 @@ class Attention(nn.Module):
     def cache_seq_len(cache: tuple) -> int:
         """从 cache 里读出已缓存的位置数（各注意力实现布局不同，故由实现自己回答）。"""
         return cache[0].shape[2]
+
+    @staticmethod
+    def truncate_cache(cache: tuple, length: int) -> tuple:
+        """把 cache 截断到前 ``length`` 个位置。
+
+        推测解码必需：验证阶段一次性把 k 个草稿 token 喂进 target，
+        target 的 cache 里因此多出 k 条记录；若只有前 m 个被接受，
+        必须把多余的 ``k - m`` 条丢掉。**不丢的后果不是报错，而是
+        后面所有位置都错位** —— 位置编码、因果掩码全对不上，
+        输出会变成看似流畅但完全不相关的文本。
+
+        MHA/GQA/MQA 的 cache 是 ``(k, v)``，序列维在第 2 维。
+
+        要求 ``length <= 当前长度``：**截断到更长的长度是编程错误，不是
+        合法操作**。这里显式报错而不是让它退化成"什么都不做" ——
+        后者会让"算错了要截到多长"这类 bug 完全静默：cache 长度对不上
+        调用方记的 offset，位置编码从此错位，而输出依然是一段通顺的文字。
+        """
+        if length < 0:
+            raise ValueError(f"截断长度不能为负: {length}")
+        cur = cache[0].shape[2]
+        if length > cur:
+            raise ValueError(
+                f"截断长度 {length} 超过了 cache 当前长度 {cur}。"
+                f"截断只能变短；要变长必须先喂进缺失的 token。"
+            )
+        if length == cur:
+            return cache
+        return tuple(t[:, :, :length] for t in cache)
 
 
 # ================================================================ MLA
@@ -1129,6 +1246,29 @@ class MLAttention(nn.Module):
     def cache_seq_len(cache: tuple) -> int:
         """c_kv 的形状是 (b, seq, rank) —— 序列维在第 1 维，不是第 2 维。"""
         return cache[0].shape[1]
+
+    @staticmethod
+    def truncate_cache(cache: tuple, length: int) -> tuple:
+        """把 MLA cache 截断到前 ``length`` 个位置（推测解码用）。
+
+        两个分量的序列维都在第 1 维：``c_kv`` 是 ``(b, seq, rank)``、
+        ``k_rope`` 是 ``(b, 1, seq, rope)``。用第 2 维去截会在
+        ``c_kv`` 上截到 rank 维 —— 形状照样合法（只要 rank ≥ length），
+        于是不报错，但缓存的内容全错。因此这里与 ``cache_seq_len``
+        成对实现，避免调用方自己猜维度。
+        """
+        if length < 0:
+            raise ValueError(f"截断长度不能为负: {length}")
+        c_kv, k_rope = cache
+        cur = c_kv.shape[1]
+        if length > cur:
+            raise ValueError(
+                f"截断长度 {length} 超过了 MLA cache 当前长度 {cur}。"
+                f"截断只能变短；要变长必须先喂进缺失的 token。"
+            )
+        if length == cur:
+            return cache
+        return (c_kv[:, :length], k_rope[:, :, :length])
 
 
 # ================================================================ 前馈网络
@@ -1903,6 +2043,47 @@ class Transformer(nn.Module):
     def reset_moe_stats(self) -> None:
         for m in self.moe_layers():
             m.zero_stats()
+
+    # ------------------------------------------------------------ 缓存操作
+    def truncate_caches(self, caches: list[tuple], length: int) -> list[tuple]:
+        """把所有层的 KV cache 截断到 ``length`` 个位置。
+
+        由各注意力实现自己回答"序列维在第几维"（MHA/GQA/MQA 是第 2 维、
+        MLA 是第 1 维），这里只负责逐层转发 —— 调用方不需要知道布局。
+        推测解码的验证阶段必须用它把 target 多算的草稿位置丢掉。
+        """
+        return [layer.attn.truncate_cache(c, length) for layer, c in
+                zip(self.layers, caches)]
+
+    def cache_len(self, caches: list[tuple]) -> int:
+        """当前 cache 里已缓存的位置数（各层一致）。"""
+        return self.layers[0].attn.cache_seq_len(caches[0]) if caches else 0
+
+    # ------------------------------------------------------------ 注意力诊断
+    def collect_attention_stats(self, enabled: bool = True) -> None:
+        """开关注意力诊断（logits 幅度 / 归一化熵）。
+
+        默认关闭。开启后每步多一次 ``.abs().max()`` 与一次熵计算，
+        都会引起 GPU→CPU 同步 —— 诊断本身会改变被测对象的性能，
+        所以必须显式打开、并在报告里注明测量时是否开启。
+        """
+        for layer in self.layers:
+            if isinstance(layer.attn, Attention):
+                layer.attn.collect_stats = enabled
+
+    def attention_stats(self) -> dict[str, list[float]]:
+        """各层的注意力诊断值（按层顺序）。
+
+        ``entropy_norm`` 越接近 0 说明注意力分布越尖锐（one-hot 化）；
+        持续下降即为「注意力塌缩」的信号，QK-Norm 正是针对它。
+        """
+        absmax, ent = [], []
+        for layer in self.layers:
+            attn = layer.attn
+            if isinstance(attn, Attention):
+                absmax.append(attn.last_logit_absmax)
+                ent.append(attn.last_entropy_norm)
+        return {"logit_absmax": absmax, "entropy_norm": ent}
 
     @torch.no_grad()
     def generate(
