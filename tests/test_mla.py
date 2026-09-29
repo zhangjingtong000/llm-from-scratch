@@ -31,7 +31,6 @@ from model.transformer import (  # noqa: E402
     ModelConfig,
     Transformer,
     config_small,
-    config_tiny,
 )
 
 
