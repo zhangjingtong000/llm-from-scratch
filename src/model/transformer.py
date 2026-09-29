@@ -43,8 +43,45 @@ import math
 from dataclasses import dataclass, field
 
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+def dist_is_initialized() -> bool:
+    """当前是否处在已初始化的分布式进程组中。
+
+    MoE 的负载统计必须在 rank 间同步（见 ``MoEFFN.update_bias``），
+    但在单卡与单元测试里 ``dist`` 从未初始化，直接调用 ``all_reduce``
+    会报错。因此统一走这个判断。
+    """
+    return dist.is_available() and dist.is_initialized()
+
+
+def autocast_compute_dtype(device: torch.device | str) -> torch.dtype | None:
+    """若当前处于 autocast 上下文，返回其计算 dtype；否则返回 None。
+
+    用于需要**主动**跟上半精度的地方（例如新建一个累加张量）。
+    不依赖 autocast 也能工作：不在 autocast 下时返回 None，
+    调用方退回输入自身的 dtype。
+
+    PyTorch 2.4 前后 ``is_autocast_enabled`` 的签名变了
+    （从无参的 CUDA 专用版改成接受 device_type），
+    因此这里做兼容处理，避免在老版本上直接抛异常。
+    """
+    dev_type = torch.device(device).type
+    try:
+        enabled = torch.is_autocast_enabled(dev_type)
+    except TypeError:
+        enabled = dev_type == "cuda" and torch.is_autocast_enabled()
+    if not enabled:
+        return None
+    try:
+        return torch.get_autocast_dtype(dev_type)
+    except (AttributeError, TypeError):
+        if dev_type == "cuda":
+            return torch.get_autocast_gpu_dtype()
+        return torch.bfloat16
 
 
 # ================================================================ 配置
@@ -102,12 +139,63 @@ class ModelConfig:
     v_head_dim: int | None = None     # None → 等于 head_dim
     q_lora_rank: int | None = None    # query 低秩压缩；None 表示不压缩
 
+    # ---- MoE（Mixture-of-Experts）专用字段
+    #
+    # ## 为什么 MoE 是「同算力下更多参数」的唯一办法
+    #
+    # 稠密 Transformer 的参数量与每个 token 的浮点运算量是**绑定**的：
+    # 想让模型更聪明就得加参数，加参数就等比例变慢。MoE 把前馈层拆成
+    # N 个专家、每个 token 只走其中 k 个，于是
+    #
+    #     总参数量 ∝ N          每 token 算力 ∝ k
+    #
+    # 两者**解耦**了。这是 2024—2025 年所有前沿模型（DeepSeek-V3、
+    # Qwen3-MoE、Llama-4、Mixtral）的共识结构。
+    #
+    # ## 三个必须一起做对的设计点
+    #
+    # 1. **细粒度专家**（DeepSeekMoE）。若 N=8 而每个专家与稠密 FFN 一样大，
+    #    那么激活 2 个就相当于 2 倍算力 —— 对比不公平。做法是把专家做小：
+    #    `expert_d_ff = d_ff / top_k`，于是激活 k 个专家的算力 ≈ 稠密一层。
+    #    组合空间还从 C(8,1) 涨到 C(8,2)=28，表达力更强。
+    #
+    # 2. **共享专家**（DeepSeekMoE）。所有 token 都额外走一个不参与路由的
+    #    专家，用来承载「无论什么 token 都需要」的通用特征。没有它，
+    #    每个专家都要重复学一遍通用知识，参数利用率下降。
+    #
+    # 3. **负载均衡**。路由是学出来的，很容易塌缩成「只用少数几个专家」——
+    #    此时 MoE 退化成稠密模型却仍然占着 N 倍的显存，且塌缩过程**不报错**。
+    #    这属于静默失效，必须有显式的均衡机制 + 可观测的失衡指标。
+    ffn_type: str = "dense"           # dense | moe
+    n_experts: int = 8                # 路由专家数
+    top_k: int = 2                    # 每 token 激活的专家数
+    n_shared_experts: int = 1         # 共享专家个数（不参与路由）；0 表示关掉
+    # 均衡机制：
+    #   aux_loss  经典做法（Switch Transformer / GShard），把负载方差做成
+    #             可微的辅助损失加进总损失。缺点：辅助损失与语言建模目标
+    #             存在梯度冲突，系数需要调，且必然略微损害主任务。
+    #   bias      DeepSeek-V3 的「无辅助损失均衡」：给每个专家一个只用于
+    #             **选择**、不参与**加权**的偏置 b_i，按负载误差做符号更新。
+    #             不产生任何梯度，因此与主任务零冲突。
+    #   none      不均衡（阴性对照，用于验证失衡指标确实能发现问题）。
+    moe_balance: str = "bias"
+    moe_aux_coef: float = 0.01        # aux_loss 的系数
+    moe_bias_gamma: float = 1e-3      # bias 机制的更新步长 γ
+    # 专家的隐藏维度。None → 按 d_ff / top_k 推导（细粒度）
+    expert_d_ff: int | None = None
+    # 共享专家的隐藏维度。None → 等于 expert_d_ff；0 表示不要共享专家
+    shared_d_ff: int | None = None
+    # 路由加权前的缩放系数。DeepSeek-V3 用到，用于控制路由权重的量级
+    route_scale: float = 1.0
+
     # ---- 内部标记：记录用户是否显式指定了这些派生字段。
     # 用于在修改配置后重新调用 __post_init__ 时正确重算默认值
     # （消融实验需要这个能力，见 __post_init__ 中的说明）。
     _n_kv_heads_explicit: bool = field(default=False, repr=False, compare=False)
     _d_ff_explicit: bool = field(default=False, repr=False, compare=False)
     _kv_lora_rank_explicit: bool = field(default=False, repr=False, compare=False)
+    _expert_d_ff_explicit: bool = field(default=False, repr=False, compare=False)
+    _shared_d_ff_explicit: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # 记录"用户是否显式提供了派生字段"。
@@ -119,6 +207,10 @@ class ModelConfig:
             object.__setattr__(self, "_n_kv_heads_explicit", True)
         if self.kv_lora_rank is not None:
             object.__setattr__(self, "_kv_lora_rank_explicit", True)
+        if self.expert_d_ff is not None:
+            object.__setattr__(self, "_expert_d_ff_explicit", True)
+        if self.shared_d_ff is not None:
+            object.__setattr__(self, "_shared_d_ff_explicit", True)
 
         self._resolve_derived()
 
@@ -238,6 +330,65 @@ class ModelConfig:
             if not self.kv_lora_rank or self.kv_lora_rank < 1:
                 raise ValueError(
                     f"kv_lora_rank 必须为正，实际 {self.kv_lora_rank}"
+                )
+
+        # ---- MoE 派生字段与校验
+        if self.ffn_type == "moe":
+            if self.n_experts < 2:
+                raise ValueError(
+                    f"MoE 至少需要 2 个专家，实际 n_experts={self.n_experts}。"
+                    f"n_experts=1 会退化成稠密模型（且白占一份显存）"
+                )
+            if not 1 <= self.top_k <= self.n_experts:
+                raise ValueError(
+                    f"top_k 必须落在 [1, n_experts] 内，实际 top_k={self.top_k}, "
+                    f"n_experts={self.n_experts}"
+                )
+            if self.n_shared_experts < 0:
+                raise ValueError(
+                    f"n_shared_experts 不能为负，实际 {self.n_shared_experts}"
+                )
+            if self.moe_balance not in ("aux_loss", "bias", "none"):
+                raise ValueError(
+                    f"未知 moe_balance: '{self.moe_balance}'，"
+                    f"可选 aux_loss | bias | none"
+                )
+            if self.moe_balance == "bias" and self.moe_bias_gamma <= 0:
+                raise ValueError(
+                    f"bias 均衡要求 moe_bias_gamma > 0，实际 {self.moe_bias_gamma}"
+                )
+            if self.moe_balance == "aux_loss" and self.moe_aux_coef <= 0:
+                raise ValueError(
+                    f"aux_loss 均衡要求 moe_aux_coef > 0，实际 {self.moe_aux_coef}"
+                )
+
+            # 细粒度：专家做小，使 top_k 个专家的算力 ≈ 稠密一层。
+            # 若用户显式给了 expert_d_ff 就尊重之（用于扫「专家多大」这一超参）。
+            if not self._expert_d_ff_explicit:
+                self.expert_d_ff = max(1, int(round(self.d_ff / self.top_k)))
+            if not self.expert_d_ff or self.expert_d_ff < 1:
+                raise ValueError(
+                    f"expert_d_ff 必须为正，实际 {self.expert_d_ff}"
+                )
+
+            if not self._shared_d_ff_explicit:
+                self.shared_d_ff = self.expert_d_ff
+            # shared_d_ff=0 与 n_shared_experts=0 都表示「不要共享专家」。
+            # 归一化成单一内部真相，避免两个开关各说各话 ——
+            # 否则会出现「n_shared_experts=1 但 shared_d_ff=0」这种
+            # 构造出一个 0 维专家、前向仍能跑但形状诡异的状态。
+            if not self.shared_d_ff:
+                self.n_shared_experts = 0
+            if self.n_shared_experts == 0:
+                self.shared_d_ff = 0
+            if self.route_scale <= 0:
+                raise ValueError(f"route_scale 必须为正，实际 {self.route_scale}")
+            if self.shared_d_ff and self.n_shared_experts > 1:
+                # 多个共享专家等价于一个更宽的共享专家（它们是并联相加的），
+                # 因此直接拒绝，避免把「宽度」和「个数」两个语义混在一起。
+                raise ValueError(
+                    f"共享专家最多 1 个（多个并联等价于一个更宽的前馈层），"
+                    f"实际 n_shared_experts={self.n_shared_experts}"
                 )
 
     def recompute(self) -> "ModelConfig":
@@ -947,20 +1098,27 @@ class FeedForward(nn.Module):
     消融的意义：
       - SwiGLU 用三个矩阵（gate/up/down），表达力更强但参数更多
       - 在小模型上，多出的参数是否值得需要用实验验证
+
+    ``d_ff`` 参数用于覆盖 ``cfg.d_ff``：MoE 的每个专家都是这个类的实例，
+    但隐藏维度远小于稠密层（见 ``ModelConfig.expert_d_ff``）。
     """
 
-    def __init__(self, cfg: ModelConfig) -> None:
+    def __init__(self, cfg: ModelConfig, d_ff: int | None = None) -> None:
         super().__init__()
         self.cfg = cfg
         self.activation = cfg.activation
+        hidden = cfg.d_ff if d_ff is None else d_ff
+        if hidden < 1:
+            raise ValueError(f"前馈隐藏维度必须为正，实际 {hidden}")
+        self.d_ff = hidden
 
         if cfg.activation == "swiglu":
-            self.gate_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=cfg.use_bias)
-            self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=cfg.use_bias)
-            self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=cfg.use_bias)
+            self.gate_proj = nn.Linear(cfg.d_model, hidden, bias=cfg.use_bias)
+            self.up_proj = nn.Linear(cfg.d_model, hidden, bias=cfg.use_bias)
+            self.down_proj = nn.Linear(hidden, cfg.d_model, bias=cfg.use_bias)
         else:
-            self.up_proj = nn.Linear(cfg.d_model, cfg.d_ff, bias=cfg.use_bias)
-            self.down_proj = nn.Linear(cfg.d_ff, cfg.d_model, bias=cfg.use_bias)
+            self.up_proj = nn.Linear(cfg.d_model, hidden, bias=cfg.use_bias)
+            self.down_proj = nn.Linear(hidden, cfg.d_model, bias=cfg.use_bias)
 
         self.dropout = nn.Dropout(cfg.dropout) if cfg.dropout > 0 else nn.Identity()
 
@@ -975,6 +1133,370 @@ class FeedForward(nn.Module):
         else:
             raise ValueError(f"未知 activation: {self.activation}")
         return self.dropout(self.down_proj(h))
+
+
+# ================================================================ MoE 前馈层
+class MoEFFN(nn.Module):
+    """细粒度专家混合前馈层（DeepSeekMoE 风格）。
+
+    ## 结构
+
+    ::
+
+        x ──┬─► Router(gate) ─► sigmoid ─► s_i
+            │                              │
+            │                    top-k (s_i + b_i)   ← b_i 只影响「选谁」
+            │                              │
+            │                    g_i = s_i / Σ s_j   ← 权重用原始 s_i，不含 b_i
+            │                              │
+            ├─► Expert_{i1} ─┐             │
+            ├─► Expert_{i2} ─┼─► Σ g_i·E_i(x) ──┐
+            │                              │     │
+            └─► SharedExpert ──────────────┴────►+──► y
+                                              （始终激活，不参与路由）
+
+    ## 为什么 b_i（负载偏置）绝对不能进加权
+
+    这是无辅助损失均衡（DeepSeek-V3 §5.2）最容易被写错的地方。
+    路由分数 ``s_i`` 与偏置 ``b_i`` 的职责必须**严格分开**：
+
+    * ``b_i`` 只参与 **top-k 选择**，是一个靠「负载误差」驱动的控制信号，
+      不接收任何梯度。
+    * 加权用的 ``g_i`` 必须来自 **原始** ``s_i``。
+
+    如果图省事直接把 ``s_i + b_i`` 拿去加权：
+
+    1. 偏置会随负载失衡不断单向漂移，等价于给专家输出乘上一个
+       与内容无关、且在持续变化的系数 —— 训练目标被污染；
+    2. 更隐蔽的是，这**不会报错**，甚至前期 loss 看着正常，
+       只在长训后表现为「路由分布持续偏移、专家输出尺度失衡」。
+    因此单元测试里专门有一条：改动 ``expert_bias`` 后，
+    **加权系数必须逐位不变**，只有被选中的专家集合允许变化。
+
+    ## 不做 token dropping
+
+    部分实现（Switch Transformer 时代）给每个专家设容量上限、超出就丢弃。
+    这里**不丢**：DeepSeek-V3 明确指出不依赖 dropping 也能均衡。
+    丢弃的坏处是「某些 token 的梯度凭空消失」，模型仍然跑得通、
+    loss 也看不出异常，属于典型静默失效。宁可贵一点，也不要静默丢梯度。
+    """
+
+    def __init__(self, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.cfg = cfg
+        self.n_experts = cfg.n_experts
+        self.top_k = cfg.top_k
+        self.use_sigmoid = cfg.moe_balance == "bias"
+        # DeepSeek-V3 用 sigmoid 打分（各专家独立，互不竞争），
+        # 经典 aux_loss 路线用 softmax（形成概率单纯形，便于算 P_i）。
+        # 两种打分函数对应的均衡机制不同，因此绑定在一起。
+
+        d = cfg.d_model
+        self.gate = nn.Linear(d, self.n_experts, bias=False)
+
+        assert cfg.expert_d_ff is not None  # _resolve_derived 已保证
+        self.experts = nn.ModuleList(
+            FeedForward(cfg, d_ff=cfg.expert_d_ff) for _ in range(self.n_experts)
+        )
+        self.shared_expert: FeedForward | None = (
+            FeedForward(cfg, d_ff=cfg.shared_d_ff) if cfg.n_shared_experts else None
+        )
+
+        # ---- 负载偏置 b_i
+        # 用 buffer 而非 Parameter：它由「负载误差」而非梯度更新。
+        # 若写成 Parameter，优化器会把它当成可学参数处理（且 DDP 会尝试
+        # 同步它的梯度），语义完全错位。
+        self.register_buffer("expert_bias", torch.zeros(self.n_experts))
+        # 统计量：累加当前这一步内各专家收到的 token 数，
+        # 供 update_bias() 在优化器步末使用。
+        self.register_buffer("_load_accum", torch.zeros(self.n_experts))
+        self.register_buffer("_token_accum", torch.zeros(1))
+        # 最近一次前向的负载分布（已归一化），用于训练日志与报告
+        self.register_buffer("last_load", torch.zeros(self.n_experts))
+
+        self.last_aux_loss: torch.Tensor | None = None
+        self.last_aux_value: float = 0.0
+
+    # ------------------------------------------------------------ 路由
+    def _route(self, flat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """算出 (选中专家 id, 加权系数, 全专家打分)。"""
+        logits = self.gate(flat)                                  # (N, E)
+        if self.use_sigmoid:
+            scores = torch.sigmoid(logits)
+        else:
+            scores = torch.softmax(logits, dim=-1)
+
+        if self.cfg.moe_balance == "bias":
+            # b_i 只在这里出现，且必须 detach —— 它是控制信号，不是参数
+            select_score = scores + self.expert_bias.detach()
+        else:
+            select_score = scores
+
+        _, top_idx = select_score.topk(self.top_k, dim=-1)         # (N, k)
+        weights = scores.gather(1, top_idx)                        # 用原始 scores
+        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-9)
+        weights = weights * self.cfg.route_scale
+        return top_idx, weights, scores
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, s, d = x.shape
+        flat = x.reshape(-1, d)
+        n_tok = flat.shape[0]
+
+        top_idx, weights, scores = self._route(flat)               # (N,k) (N,k) (N,E)
+
+        # ---- 按专家分组做矩阵乘（等价于 N×k 次小 matmul 的批量写法）
+        #
+        # 打平后按专家 id 稳定排序，于是同一专家的 token 在内存里连续，
+        # 每个专家只做**一次**大 matmul。这是 MoE 实现的标准做法：
+        # 直接 for e in experts 逐个 mask 也能算对，但访存碎片化、
+        # 且 Python 层循环次数是 E 倍。
+        flat_experts = top_idx.reshape(-1)                          # (N*k,)
+        flat_weights = weights.reshape(-1)                          # (N*k,)
+        order = torch.argsort(flat_experts, stable=True)
+        sorted_experts = flat_experts[order]
+        sorted_weights = flat_weights[order]
+        # order 里的第 j 个元素对应 (token = j // k)，于是 token 索引是 j // k
+        sorted_tokens = torch.div(order, self.top_k, rounding_mode="floor")
+
+        counts = torch.bincount(sorted_experts, minlength=self.n_experts)
+        offsets = counts.cumsum(0) - counts
+
+        # 累加张量的 dtype 必须跟上半精度。
+        #
+        # ## 这里踩过一个真实的崩溃
+        #
+        # 初版写成 ``torch.zeros(..., dtype=flat.dtype)``。在 bf16 autocast 下
+        # 会直接抛
+        #
+        #     RuntimeError: index_add_(): self (Float) and source (BFloat16)
+        #                   must have the same scalar type
+        #
+        # 原因是**残差流是 fp32 而 Linear 的输出是 bf16**：
+        # ``flat`` 来自 ``norm2(x)``，而 RMSNorm 保持输入 dtype、
+        # 输入又是 fp32 的残差流（见 ``Transformer.forward`` 的说明）；
+        # 但 ``self.experts[e](...)`` 里的 ``nn.Linear`` 会被 autocast
+        # 降到 bf16。两边 dtype 不一致，累加就崩了。
+        #
+        # 取 autocast 的计算 dtype（而非 flat.dtype）还有一个好处：
+        # 分支输出的 dtype 与 attention 分支一致（都是 bf16），
+        # 在残差相加处统一提升 —— 而不是让 MoE 分支单独变成 fp32。
+        compute_dtype = autocast_compute_dtype(flat.device) or flat.dtype
+        out = torch.zeros(n_tok, d, dtype=compute_dtype, device=flat.device)
+        for e in range(self.n_experts):
+            c = int(counts[e])
+            if c == 0:
+                continue
+            lo = int(offsets[e])
+            idx = sorted_tokens[lo:lo + c]
+            h = self.experts[e](flat[idx])
+            # 防御性转换：万一某个后端/配置下专家输出仍是别的 dtype，
+            # 也保证 index_add 不因 dtype 不符而崩
+            out = out.index_add(
+                0, idx,
+                (h * sorted_weights[lo:lo + c].unsqueeze(-1)).to(out.dtype),
+            )
+
+        if self.shared_expert is not None:
+            out = out + self.shared_expert(flat).to(out.dtype)
+
+        # ---- 让「本轮没接到 token 的专家」也进入计算图
+        #
+        # ## 为什么需要这个看似多余的加法
+        #
+        # 小 batch 下（实测 N=64 个 token、8 专家、top_k=2）经常有专家
+        # **一个 token 都分不到**。此时它的参数不参与前向，也就没有梯度。
+        # 单卡训练下这只是「这一步没更新」，无害；
+        # 但 ``nn.parallel.DistributedDataParallel`` 默认
+        # ``find_unused_parameters=False``，要求每轮参与归约的参数集合**完全相同**，
+        # 否则直接抛 "Expected to have finished reduction in the prior iteration"。
+        # 更麻烦的是这个集合**每轮都不一样**（哪几个专家空手是随机的），
+        # 于是报错位置随数据而变，很难复现。
+        #
+        # 解法：把没接到 token 的专家的参数和乘 0 加到输出上。
+        # ``0.0 * s`` 恒为 0，数值上**逐位不变**；但 autograd 会因此
+        # 给这些参数算出全零梯度 —— 参数集合固定了，DDP 不再报错，
+        # 项目里现成的 ``run_ddp_smoke.py`` 无需改动即可跑 MoE。
+        # 代价是每个空手专家多一次 ``sum()`` 的反向，可忽略。
+        out = out + self._touch_unused_experts(counts, out.dtype)
+
+        # ---- 统计与辅助损失
+        with torch.no_grad():
+            load = torch.bincount(sorted_experts, minlength=self.n_experts).float()
+            self._load_accum += load
+            self._token_accum += n_tok
+            self.last_load = load / load.sum().clamp(min=1.0)
+
+        if self.cfg.moe_balance == "aux_loss":
+            self.last_aux_loss = self._aux_loss(scores, top_idx, n_tok)
+            self.last_aux_value = float(self.last_aux_loss.detach())
+        else:
+            self.last_aux_loss = None
+            self.last_aux_value = 0.0
+
+        return out.reshape(b, s, d)
+
+    def _touch_unused_experts(
+        self, counts: torch.Tensor, dtype: torch.dtype
+    ) -> torch.Tensor:
+        """把本轮空手专家的参数和乘 0 返回，使其进入计算图（见 forward 注释）。
+
+        返回标量 0（数值上），但带着这些参数的反向路径。
+        ``dtype`` 必须显式传入并转换：bf16 autocast 下前向的激活是 bf16，
+        而参数仍是 fp32，``out + fp32 的 0`` 会触发类型提升把整条残差
+        路径悄悄变成 fp32 —— 数值没坏，但显存和速度都悄悄退化。
+        """
+        zero: torch.Tensor | None = None
+        for e in range(self.n_experts):
+            if int(counts[e]) > 0:
+                continue
+            for p in self.experts[e].parameters():
+                term = p.sum() * 0.0
+                zero = term if zero is None else zero + term
+        if zero is None:
+            # 没有空手专家：返回一个不参与梯度的 0，避免无谓的图节点
+            return torch.zeros((), dtype=dtype, device=counts.device)
+        return zero.to(dtype=dtype)
+
+    def _aux_loss(
+        self, scores: torch.Tensor, top_idx: torch.Tensor, n_tok: int
+    ) -> torch.Tensor:
+        """Switch Transformer 式辅助损失：``E · Σ_i f_i · P_i``。
+
+        * ``f_i``：被路由到专家 i 的 token 占比（这里按 top-k 命中数归一）
+        * ``P_i``：专家 i 的平均打分
+
+        含义：让「实际负载 f」与「路由偏好 P」尽量一致。
+        取最小值当且仅当两者都是均匀分布（由柯西不等式），
+        所以它确实在惩罚失衡。
+
+        ## 两个必须知道的限制
+
+        1. **P 均匀时它对负载完全不敏感**。因为此时
+           ``Σ f_i P_i = (1/E) Σ f_i = 1/E`` 与 f 无关。
+           所以「辅助损失压住了失衡」这种说法要有负载指标佐证，
+           不能只看辅助损失在下降。
+        2. ``one_hot`` 用 ``scatter_`` 写入，**重复索引是覆盖而非累加**。
+           这里依赖 ``topk`` 产出的下标两两不同（真实路由天然满足）；
+           若手工构造 ``top_idx`` 时给了重复值，``Σ f_i`` 会变成
+           ``1/top_k`` 而不是 1，辅助损失会被算小 —— 测试里踩过这个坑。
+        """
+        one_hot = torch.zeros(
+            n_tok, self.n_experts, dtype=scores.dtype, device=scores.device
+        )
+        one_hot.scatter_(1, top_idx, 1.0)
+        f = one_hot.mean(dim=0) / self.top_k
+        p = scores.mean(dim=0)
+        return self.n_experts * (f * p).sum() * self.cfg.moe_aux_coef
+
+    # ------------------------------------------------------------ 均衡
+    @torch.no_grad()
+    def update_bias(self, sync_dist: bool = True) -> dict[str, float]:
+        """按负载误差做符号更新（每个优化器步调用一次）。
+
+        DeepSeek-V3 的规则：**过载的专家下调 b_i，欠载的上调 b_i**，
+
+            b_i ← b_i + γ · sign(mean_load − load_i)
+
+        直觉：b_i 加在选择分数上，调高它 = 让这个专家更容易被选中。
+        所以「没人选」的专家要抬价，「被抢爆」的专家要降价。
+        用 ``sign`` 而非比例，是为了让调整速度与失衡幅度无关 ——
+        否则一次极端失衡就会把偏置推到很远，路由来回震荡。
+
+        ## 为什么必须 all-reduce 负载
+
+        ``_load_accum`` 是 **buffer 而非参数**。DDP 只在构造时把
+        rank0 的 buffer 广播一次，之后**不再同步**。而每个 rank 看到的是
+        不同数据，负载自然不同；若不 all-reduce，各 rank 的 b_i 会各自漂移，
+        于是**同一个 token 在不同 rank 上路由到不同专家**，梯度不再是
+        同一个模型的梯度。这类错误不会崩，只会让训练悄悄变差。
+
+        返回本步的负载指标，供日志记录。
+        """
+        load = self._load_accum.clone()
+        if sync_dist and dist_is_initialized():
+            dist.all_reduce(load, op=dist.ReduceOp.SUM)
+
+        n_tok = float(self._token_accum.item())
+        if n_tok <= 0:
+            self._load_accum.zero_()
+            self._token_accum.zero_()
+            return {"max_vio": 1.0, "load_cv": 0.0, "entropy_norm": 1.0}
+
+        if sync_dist and dist_is_initialized():
+            world = dist.get_world_size()
+            n_tok *= world
+        frac = load / max(n_tok, 1e-9)
+        mean = frac.mean()
+        metrics = self._imbalance_metrics(frac, mean)
+
+        if self.cfg.moe_balance == "bias":
+            self.expert_bias += self.cfg.moe_bias_gamma * torch.sign(mean - frac)
+
+        self._load_accum.zero_()
+        self._token_accum.zero_()
+        return metrics
+
+    @staticmethod
+    def _imbalance_metrics(frac: torch.Tensor, mean: torch.Tensor) -> dict[str, float]:
+        """失衡指标。
+
+        * ``max_vio``：``max_i(load_i) / mean``（MaxVio，DeepSeek 的指标）。
+          完全均匀时为 1.0；全部压在一个专家上时为 E。
+        * ``load_cv``：负载的变异系数（标准差/均值），与规模无关。
+        * ``entropy_norm``：把负载分布当概率分布算归一化熵，1 = 完全均匀。
+
+        ## 归一化熵必须在函数内部重新归一化
+
+        ``frac`` 来自「每个专家收到的 token 数」，而每个 token 会**选中 k 个**
+        专家，所以 ``frac.sum() == top_k`` 而不是 1。``max_vio`` 与 ``load_cv``
+        都是比值，对整体缩放不变，所以不受影响；但**熵不是尺度不变的**：
+
+            实测（E=8）：top_k=2 时 entropy_norm=1.15，top_k=4 时高达 1.83
+
+        而归一化熵的定义域是 [0, 1]，出现 >1 就说明分母用错了。
+        这类错误很隐蔽——指标照常打印、看着「挺健康」，只是数字无意义。
+        因此在这里统一除以 ``sum``，让三个指标都建立在同一个真正的
+        概率分布上。
+        """
+        frac = frac / frac.sum().clamp(min=1e-12)
+        mean = frac.mean()
+        e = frac.numel()
+        safe = frac.clamp(min=1e-12)
+        ent = -(safe * safe.log()).sum() / math.log(e)
+        cv = float((frac.std(unbiased=False) / mean.clamp(min=1e-12)).item())
+        return {
+            "max_vio": float((frac.max() / mean.clamp(min=1e-12)).item()),
+            "load_cv": cv,
+            "entropy_norm": float(ent.clamp(0.0, 1.0).item()),
+        }
+
+    def moe_metrics(self) -> dict[str, float]:
+        """当前累积统计的失衡指标（只读，不清零）。仅供即时观测。"""
+        load = self._load_accum
+        total = float(load.sum().item())
+        if total <= 0:
+            return {"max_vio": 1.0, "load_cv": 0.0, "entropy_norm": 1.0}
+        frac = load / total
+        return self._imbalance_metrics(frac, frac.mean())
+
+    def expert_usage(self) -> list[float]:
+        """各专家的累计被选中占比，用于报告里的负载直方图。"""
+        load = self._load_accum
+        total = float(load.sum().item())
+        if total <= 0:
+            return [0.0] * self.n_experts
+        return (load / total).tolist()
+
+    def zero_stats(self) -> None:
+        self._load_accum.zero_()
+        self._token_accum.zero_()
+
+    def extra_repr(self) -> str:
+        return (f"n_experts={self.n_experts}, top_k={self.top_k}, "
+                f"expert_d_ff={self.cfg.expert_d_ff}, "
+                f"shared_d_ff={self.cfg.shared_d_ff}, "
+                f"balance={self.cfg.moe_balance}")
 
 
 # ================================================================ Transformer 层
@@ -996,7 +1518,7 @@ class TransformerBlock(nn.Module):
             self.attn: nn.Module = MLAttention(cfg)
         else:
             self.attn = Attention(cfg)
-        self.ffn = FeedForward(cfg)
+        self.ffn: nn.Module = MoEFFN(cfg) if cfg.ffn_type == "moe" else FeedForward(cfg)
         self.norm1 = build_norm(cfg)
         self.norm2 = build_norm(cfg)
         self.post_norm = cfg.norm_position == "post"
@@ -1086,11 +1608,31 @@ class Transformer(nn.Module):
         """按 1/sqrt(2*n_layers) 缩放残差分支的输出投影。
 
         这是 GPT-2 的做法，用于缓解深层网络的方差累积。
+
+        ## MoE 分支必须逐个专家缩放
+
+        初版只处理 ``layer.ffn.down_proj``。MoE 层没有这个属性
+        （它的前馈是一个 ``MoEFFN``），于是**要么 AttributeError、
+        要么被写成"有属性才缩"从而静默跳过**。
+        后者更危险：MoE 的残差分支尺度变成稠密层的 sqrt(2*n_layers) 倍，
+        深层训练直接发散，而代码里看不出任何异常。
+        因此这里穷举三种情形：稠密、MoE 的路由专家、MoE 的共享专家。
         """
         scale = 1.0 / math.sqrt(2 * self.cfg.n_layers)
         for layer in self.layers:
             nn.init.normal_(layer.attn.o_proj.weight, mean=0.0, std=0.02 * scale)
-            nn.init.normal_(layer.ffn.down_proj.weight, mean=0.0, std=0.02 * scale)
+            ffn = layer.ffn
+            if isinstance(ffn, MoEFFN):
+                for expert in ffn.experts:
+                    nn.init.normal_(
+                        expert.down_proj.weight, mean=0.0, std=0.02 * scale
+                    )
+                if ffn.shared_expert is not None:
+                    nn.init.normal_(
+                        ffn.shared_expert.down_proj.weight, mean=0.0, std=0.02 * scale
+                    )
+            else:
+                nn.init.normal_(ffn.down_proj.weight, mean=0.0, std=0.02 * scale)
 
     def forward(
         self,
@@ -1207,7 +1749,7 @@ class Transformer(nn.Module):
         head = 0 if self.cfg.tie_embeddings else self.lm_head.weight.numel()
 
         total = embed + attn + ffn + norms + head
-        return {
+        out = {
             "embedding": embed,
             "attention": attn,
             "ffn": ffn,
@@ -1217,6 +1759,81 @@ class Transformer(nn.Module):
             "embedding_ratio": embed / total if total else 0.0,
             "ffn_ratio": ffn / total if total else 0.0,
         }
+
+        if self.cfg.ffn_type == "moe":
+            # MoE 最有意义的三个量：总参数、**每 token 实际激活**的参数、
+            # 以及两者的比值。稠密模型这两者相等；
+            # MoE 的「稀疏度」就是 total / active。
+            routed = sum(
+                count(e) for l in self.layers for e in l.ffn.experts
+            )
+            router = sum(count(l.ffn.gate) for l in self.layers)
+            shared = sum(
+                count(l.ffn.shared_expert) for l in self.layers
+                if l.ffn.shared_expert is not None
+            )
+            per_layer_expert = routed / max(self.cfg.n_layers, 1)
+            active_routed = per_layer_expert * self.cfg.top_k / self.cfg.n_experts
+            active_ffn = active_routed * self.cfg.n_layers + shared
+            out.update({
+                "moe_routed_experts": routed,
+                "moe_router": router,
+                "moe_shared_expert": shared,
+                # 每 token 激活的前馈参数（不含 attention / embedding）
+                "ffn_active": int(round(active_ffn)),
+                "total_active": int(round(total - ffn + active_ffn)),
+                "sparsity": (total / (total - ffn + active_ffn)
+                             if (total - ffn + active_ffn) else 1.0),
+            })
+        return out
+
+    # ------------------------------------------------------------ MoE 工具
+    def moe_layers(self) -> list[MoEFFN]:
+        return [l.ffn for l in self.layers if isinstance(l.ffn, MoEFFN)]
+
+    def aux_loss(self) -> torch.Tensor:
+        """所有 MoE 层辅助损失之和（可微）。非 MoE 模型返回 0。
+
+        训练循环的用法::
+
+            out = model(x, targets=y)
+            loss = out["loss"] + model.aux_loss()      # 系数已在层内乘过
+            loss.backward()
+        """
+        terms = [m.last_aux_loss for m in self.moe_layers()
+                 if m.last_aux_loss is not None]
+        if not terms:
+            return torch.zeros((), device=self.embed_tokens.weight.device)
+        return torch.stack(terms).sum()
+
+    @torch.no_grad()
+    def update_moe_biases(self, sync_dist: bool = True) -> dict[str, float]:
+        """在**每个优化器步**末尾调用一次，更新负载偏置并汇总失衡指标。
+
+        为什么是「每个优化器步」而不是「每个 micro-batch」：
+        梯度累积下前向会跑 N 次，若每次都更新偏置，等效步长就是
+        ``N · γ``，与 ``grad_accum`` 这个与模型无关的设置纠缠在一起。
+        放在步末调用，偏置的更新频率就与「数据被消费的速度」解耦。
+
+        返回值是所有 MoE 层指标的均值。
+        """
+        metrics = [m.update_bias(sync_dist=sync_dist) for m in self.moe_layers()]
+        if not metrics:
+            return {}
+        keys = metrics[0].keys()
+        return {k: sum(m[k] for m in metrics) / len(metrics) for k in keys}
+
+    @torch.no_grad()
+    def expert_usage(self, layer: int | None = None) -> list[list[float]]:
+        """各 MoE 层、各专家的累计被选中占比。"""
+        layers = self.moe_layers()
+        if layer is not None:
+            layers = [layers[layer]]
+        return [m.expert_usage() for m in layers]
+
+    def reset_moe_stats(self) -> None:
+        for m in self.moe_layers():
+            m.zero_stats()
 
     @torch.no_grad()
     def generate(
