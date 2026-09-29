@@ -443,6 +443,187 @@ def test_moe_balance_none_is_a_real_negative_control() -> None:
     print("  [PASS] none 组确实是有效的阴性对照")
 
 
+# ================================================================ 批量专家计算
+def _reference_expert_forward(moe: MoEFFN, flat: torch.Tensor) -> torch.Tensor:
+    """逐专家 Python 循环的**参考实现**（数值上等价于改动前的代码）。
+
+    用于验证 ``bmm`` 批量实现算的是同一个函数。性能修复改了计算路径
+    （padding + bmm vs 逐专家 gather + matmul），必须证明它没换掉语义 ——
+    否则"更快"是在拿正确性换的。
+    """
+    top_idx, weights, _ = moe._route(flat)
+    flat_experts = top_idx.reshape(-1)
+    flat_weights = weights.reshape(-1)
+    order = torch.argsort(flat_experts, stable=True)
+    sorted_experts = flat_experts[order]
+    sorted_weights = flat_weights[order]
+    sorted_tokens = torch.div(order, moe.top_k, rounding_mode="floor")
+    counts = torch.bincount(sorted_experts, minlength=moe.n_experts)
+    offsets = counts.cumsum(0) - counts
+
+    out = torch.zeros(flat.shape[0], flat.shape[-1], dtype=flat.dtype)
+    for e in range(moe.n_experts):
+        c = int(counts[e])
+        if c == 0:
+            continue
+        lo = int(offsets[e])
+        idx = sorted_tokens[lo:lo + c]
+        h = moe.experts[e](flat[idx])
+        out = out.index_add(0, idx,
+                            h * sorted_weights[lo:lo + c].unsqueeze(-1))
+    if moe.shared_expert is not None:
+        out = out + moe.shared_expert(flat)
+    return out
+
+
+@pytest.mark.parametrize("n_experts,top_k,n_tok", [
+    (8, 2, 256), (16, 2, 64), (32, 2, 64), (64, 2, 128),
+    (8, 1, 16), (16, 1, 8), (64, 4, 256),
+])
+def test_moe_batched_matches_loop_reference(n_experts, top_k, n_tok) -> None:
+    """``bmm`` 批量实现必须与逐专家循环**数值等价**。
+
+    容差取相对 1e-5：两条路径的浮点归约顺序不同（bmm 与多次小 matmul），
+    fp32 下差异在 1e-7 量级。任何**对齐**错误（padding 索引错位、
+    路由权重张冠李戴）都会带来 1e-2 以上的差异，因此这个容差有区分力。
+    """
+    torch.manual_seed(0)
+    cfg = _moe_cfg(n_experts=n_experts, top_k=top_k, n_shared_experts=0)
+    moe = MoEFFN(cfg)
+    moe.eval()
+    x = torch.randn(1, n_tok, cfg.d_model)
+    flat = x.reshape(-1, cfg.d_model)
+
+    with torch.no_grad():
+        ref = _reference_expert_forward(moe, flat)
+        got = moe(x).reshape(-1, cfg.d_model)
+
+    diff = float((ref - got).abs().max())
+    scale = float(ref.abs().max()) + 1e-12
+    assert diff / scale < 1e-5, (
+        f"批量实现与循环参考不等价：绝对差 {diff:.3e}，"
+        f"相对差 {diff/scale:.3e}"
+    )
+
+
+def test_moe_batched_handles_idle_experts() -> None:
+    """token 数远少于专家数时（大量空手专家）批量实现仍须正确。
+
+    这是 padding 最容易出错的情形：``max_c`` 取自最大的那个专家，
+    多数专家的整块都是 padding（索引被 clamp 到 0）。
+    若 padding 的权重没有被置 0，输出里会混进索引 0 的 token 贡献。
+    """
+    torch.manual_seed(0)
+    cfg = _moe_cfg(n_experts=32, top_k=1, n_shared_experts=0)
+    moe = MoEFFN(cfg)
+    moe.eval()
+    x = torch.randn(1, 8, cfg.d_model)
+    flat = x.reshape(-1, cfg.d_model)
+
+    with torch.no_grad():
+        ref = _reference_expert_forward(moe, flat)
+        got = moe(x).reshape(-1, cfg.d_model)
+        top_idx, _, _ = moe._route(flat)
+        n_nonempty = int(torch.unique(top_idx.reshape(-1)).numel())
+
+    assert n_nonempty < 32, "这条测试需要出现空手专家才有意义"
+    assert float((ref - got).abs().max()) < 1e-5
+
+
+def test_moe_batched_handles_extreme_imbalance() -> None:
+    """极端失衡（所有 token 挤到 1 个专家）时仍须正确。
+
+    这是 padding 浪费最大的情形：``max_c == 全部 token 数``，
+    而其余 15 个专家全是 padding。
+    """
+    torch.manual_seed(0)
+    cfg = _moe_cfg(n_experts=16, top_k=1, n_shared_experts=0)
+    moe = MoEFFN(cfg)
+    moe.eval()
+    with torch.no_grad():
+        moe.expert_bias[0] = 100.0        # bias 只影响选择，不影响权重
+    x = torch.randn(1, 64, cfg.d_model)
+    flat = x.reshape(-1, cfg.d_model)
+
+    with torch.no_grad():
+        ref = _reference_expert_forward(moe, flat)
+        got = moe(x).reshape(-1, cfg.d_model)
+        top_idx, _, _ = moe._route(flat)
+        n_nonempty = int(torch.unique(top_idx.reshape(-1)).numel())
+
+    assert n_nonempty == 1, f"期望全部挤到 1 个专家，实际 {n_nonempty}"
+    assert float((ref - got).abs().max()) < 1e-5
+
+
+def test_moe_batched_gradients_match_loop() -> None:
+    """梯度也必须等价 —— 前向对了但反向错的情况是存在的。
+
+    padding 位置若参与了梯度累加（例如权重没置 0），反向会算出
+    与参考不同的梯度。逐参数比对是唯一能发现它的方式。
+    """
+    torch.manual_seed(0)
+    cfg = _moe_cfg(n_experts=16, top_k=2, n_shared_experts=0)
+    moe = MoEFFN(cfg)
+    x = torch.randn(1, 64, cfg.d_model)
+    flat = x.reshape(-1, cfg.d_model)
+
+    _reference_expert_forward(moe, flat).sum().backward()
+    ref = {n: p.grad.clone() for n, p in moe.named_parameters()
+           if p.grad is not None}
+    moe.zero_grad(set_to_none=True)
+
+    moe(x).reshape(-1, cfg.d_model).sum().backward()
+    got = {n: p.grad.clone() for n, p in moe.named_parameters()
+           if p.grad is not None}
+
+    assert set(ref) == set(got), (
+        f"梯度集合不同：参考 {len(ref)} 个，批量 {len(got)} 个。"
+        f"缺 {sorted(set(ref)-set(got))[:5]}"
+    )
+    for name in ref:
+        d = float((ref[name] - got[name]).abs().max())
+        scale = float(ref[name].abs().max()) + 1e-12
+        assert d / scale < 1e-5, f"{name} 的梯度不等价：相对差 {d/scale:.3e}"
+
+
+def test_moe_stacked_weights_rebuilt_after_param_change() -> None:
+    """权重被原地修改后，堆叠缓存必须重建。
+
+    ## 这条测试守的是一个很难查的静默失效
+
+    ``bmm`` 需要把专家权重堆成 3D 张量。若在 ``__init__`` 时就堆好并缓存，
+    之后 ``_init_weights`` / ``_scale_residual_init`` 对**原参数**的改写
+    就不会反映到副本里 —— 训练会用一组"冻结在初始化时刻"的权重，
+    而 loss 照样下降（只是下降得莫名其妙），代码里看不出任何异常。
+
+    实现用参数的 ``_version`` 做校验。这里直接验证：改一个专家的权重后，
+    前向输出必须跟着变。
+    """
+    torch.manual_seed(0)
+    cfg = _moe_cfg(n_experts=8, top_k=2, n_shared_experts=0)
+    moe = MoEFFN(cfg)
+    moe.eval()
+    x = torch.randn(1, 32, cfg.d_model)
+
+    with torch.no_grad():
+        before = moe(x).clone()
+        _ = moe._stacked_weights()              # 建立缓存
+        # 原地改一个专家的权重
+        moe.experts[0].down_proj.weight.mul_(0.0)
+        after = moe(x)
+
+    assert not torch.equal(before, after), (
+        "改了专家权重但输出没变 —— 堆叠缓存没有重建，"
+        "训练会静默地使用冻结的旧权重"
+    )
+    # 且新输出必须与参考实现一致
+    with torch.no_grad():
+        flat = x.reshape(-1, cfg.d_model)
+        ref = _reference_expert_forward(moe, flat)
+        got = moe(x).reshape(-1, cfg.d_model)
+    assert float((ref - got).abs().max()) < 1e-5
+
+
 # ================================================================ 梯度与图
 def test_moe_all_experts_receive_gradient() -> None:
     """每个专家都必须进入计算图，包括本轮没接到 token 的专家。

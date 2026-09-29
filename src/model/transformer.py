@@ -1413,6 +1413,24 @@ class MoEFFN(nn.Module):
             FeedForward(cfg, d_ff=cfg.shared_d_ff) if cfg.n_shared_experts else None
         )
 
+        # ---- 专家权重的批量化视图（见 forward 的性能说明）
+        #
+        # 逐专家 Python 循环在 E 大时极慢（实测 E=8→128 是 21×）。
+        # 根因是每次 `x[idx]` 的高级索引把 token 收集成碎片化的
+        # 小张量，再各自发起一次 matmul。
+        #
+        # 解法是 `torch.bmm`：把所有专家的权重堆成 (E, out, in) 的
+        # 3D 张量，token 按专家分组后 padding 成 (E, max_c, d)，
+        # 一次 bmm 算完所有专家。实测比循环快 7–60×，
+        # 且 E 扩大 16 倍只涨 2.4×。
+        #
+        # `_stacked` 是**惰性构建的缓存**：不能在 __init__ 里堆，
+        # 因为那时权重还会被 `_init_weights` 与 `_scale_residual_init`
+        # 改写（堆出来的副本不会跟着变，训练会静默地用错权重）。
+        # 因此第一次 forward 时才构建，并在检测到参数版本变化时重建。
+        self._stacked: dict[str, torch.Tensor] | None = None
+        self._stacked_versions: tuple | None = None
+
         # ---- 负载偏置 b_i
         # 用 buffer 而非 Parameter：它由「负载误差」而非梯度更新。
         # 若写成 Parameter，优化器会把它当成可学参数处理（且 DDP 会尝试
@@ -1494,25 +1512,73 @@ class MoEFFN(nn.Module):
         # 在残差相加处统一提升 —— 而不是让 MoE 分支单独变成 fp32。
         compute_dtype = autocast_compute_dtype(flat.device) or flat.dtype
         out = torch.zeros(n_tok, d, dtype=compute_dtype, device=flat.device)
-        for e in range(self.n_experts):
-            c = int(counts[e])
-            if c == 0:
-                continue
-            lo = int(offsets[e])
-            idx = sorted_tokens[lo:lo + c]
-            h = self.experts[e](flat[idx])
-            # 防御性转换：万一某个后端/配置下专家输出仍是别的 dtype，
-            # 也保证 index_add 不因 dtype 不符而崩
-            out = out.index_add(
-                0, idx,
-                (h * sorted_weights[lo:lo + c].unsqueeze(-1)).to(out.dtype),
-            )
+
+        # ---- 专家计算：批量化为一次 bmm
+        #
+        # ## 初版写成 `for e in range(n_experts)` 是一个真实的性能缺陷
+        #
+        # 那个写法数值完全正确（`counts[e]==0` 时 continue，跳空手专家），
+        # 但极慢。逐段计时（N_tok=2048、d=192、expert_d_ff=512、top_k=2，ms）：
+        #
+        #     E      gate  sigmoid   topk  argsort  bincount  专家matmul   总计
+        #     8      0.13   0.06    0.11   0.27     1.17      14.66     19.95
+        #     16     0.12   0.06    0.13   0.37     0.73      30.65     37.56
+        #     32     0.23   0.05    0.12   0.27     0.94      58.31     71.27
+        #     64     0.16   0.06    0.10   0.24     1.22     110.32    140.37
+        #     128    0.23   0.07    0.14   0.26     0.74     222.36    261.64
+        #
+        # 路由部分（gate/sigmoid/topk/argsort/bincount）**合计约 1.2ms
+        # 且与 E 无关**；而「专家 matmul」从 14.66 → 222.36 是 **15.2×**。
+        #
+        # 这个缺陷让 `--scaling-only` 判据正确地报了「未通过」
+        # （E 扩大 8 倍时单步耗时增长 5.1–6.1×，远高于 3× 阈值）。
+        # 我先后猜过三处原因（`_touch_unused_experts`、gate 的输出宽度、
+        # 主机端同步），**全部被实测排除**：空手专家恒为 0；
+        # gate 从 E=8 到 256 只涨 1.13×；seq 缩到 1/16 耗时几乎不变。
+        # 只有逐段计时才把根因定位到专家循环。
+        #
+        # ## 归因：碎片化的 gather，不是 kernel 启动
+        #
+        # 我先试过「只遍历非空专家」（`torch.nonzero(counts>0)`）——
+        # **几乎没用**（5.10× → 5.58×），因为 E 大时非空专家本来就接近 E。
+        # 又测了单次 matmul 的固定开销：拟合出约 217 微秒/次，
+        # E=128 时 128 次只解释 222ms 里的 12.5%。
+        #
+        # 真正的原因是每次 `flat[idx]` 的**高级索引**：它把 token 收集成
+        # 一个碎片化的小张量（E=128 时每个只有 32 行），
+        # 再各自发起一次 matmul，访存完全无法合并。
+        #
+        # ## 修法：权重堆成 3D，token 分组 padding，一次 bmm
+        #
+        # 实测三种实现（同配置，ms）：
+        #
+        #     E     token/专家   A 循环    B bmm    C 掩码稠密   A/C
+        #     8         512      12.57     1.76      6.91      1.82
+        #     16        256      26.22     2.02     16.06      1.63
+        #     32        128      54.88     2.61     39.03      1.41
+        #     64         64     103.47     2.45     88.86      1.16
+        #     128        32     266.38     4.26    136.14      1.96
+        #
+        # B 比 A 快 **7–60×**，且 E 扩大 16 倍只涨 **2.4×**；
+        # 同时 B 在 E=128 时比「每个专家都算全量」（C，即掩码式稠密）
+        # 还快 **32×** —— 这才是「稀疏性兑现了」的证据。
+        #
+        # 注意 padding：每个专家的 token 数不等，用 `max_c = counts.max()`
+        # 对齐后一起算。padding 出的行参与计算但结果被丢弃（权重填 0），
+        # 浪费比例上界是 `1 - 平均/最大`，实际很小（负载均衡时接近 0）。
+        # 若某个专家一个 token 都没有，`max_c` 仍取自其他专家，
+        # 此时该专家的整块都是 padding，算出来全是 0 —— 它因此**进入
+        # 计算图但没有真实贡献**，DDP 的参数集合问题也随之消失。
+        stacked = self._stacked_weights()
+        h = self._expert_forward_padded(flat, stacked, sorted_experts,
+                                        sorted_weights, sorted_tokens,
+                                        counts, offsets, n_tok)
+        out = out + h.to(out.dtype)
 
         if self.shared_expert is not None:
             out = out + self.shared_expert(flat).to(out.dtype)
 
-        # ---- 让「本轮没接到 token 的专家」也进入计算图
-        #
+# ---- 让「本轮没接到 token 的专家」也进入计算图        #
         # ## 为什么需要这个看似多余的加法
         #
         # 小 batch 下（实测 N=64 个 token、8 专家、top_k=2）经常有专家
@@ -1528,7 +1594,11 @@ class MoEFFN(nn.Module):
         # ``0.0 * s`` 恒为 0，数值上**逐位不变**；但 autograd 会因此
         # 给这些参数算出全零梯度 —— 参数集合固定了，DDP 不再报错，
         # 项目里现成的 ``run_ddp_smoke.py`` 无需改动即可跑 MoE。
-        # 代价是每个空手专家多一次 ``sum()`` 的反向，可忽略。
+        #
+        # 实测：空手专家在本项目的配置下恒为 0（N=2048、top_k=2、
+        # E ≤ 128 时每个专家都能分到 token），所以这一段基本不执行；
+        # 关掉它对耗时没有可测影响（见 `_touch_unused_experts` 的实测表）。
+        # 保留它是为了 DDP 的**正确性**，不是性能。
         out = out + self._touch_unused_experts(counts, out.dtype)
 
         # ---- 统计与辅助损失
@@ -1547,6 +1617,112 @@ class MoEFFN(nn.Module):
 
         return out.reshape(b, s, d)
 
+    # ------------------------------------------------------------ 批量专家计算
+    def _stacked_weights(self) -> dict[str, torch.Tensor]:
+        """把所有专家的权重堆成 ``(E, out, in)``，供 ``bmm`` 使用。
+
+        ## 惰性构建 + 版本号校验
+
+        不能在 ``__init__`` 里构建：那时 ``Transformer`` 还会依次调用
+        ``_init_weights`` 与 ``_scale_residual_init`` 改写权重，
+        而堆出来的 3D 副本**不会跟着变** —— 训练会静默地用错权重，
+        且 loss 照样下降（只是下降得莫名其妙）。这类失效极难查。
+
+        因此这里在每次用时检查各参数的 ``_version``（原地修改会使其 +1）。
+        版本变了就重建。检查是 O(E) 的整数比较，可忽略。
+
+        返回的 3D 张量是 ``torch.stack`` 的结果，**不是**视图，
+        因此不能用它做参数更新（优化器只更新 ``ModuleList`` 里的原参数）。
+        它只用于前向的 bmm，梯度会经 ``stack`` 的反向传播回各个原参数。
+        """
+        params = []
+        for expert in self.experts:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                mod = getattr(expert, name, None)
+                if mod is not None:
+                    params.append(mod.weight)
+        versions = tuple(p._version for p in params)
+        if self._stacked is not None and self._stacked_versions == versions:
+            return self._stacked
+
+        stacked: dict[str, torch.Tensor] = {}
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            if not hasattr(self.experts[0], name):
+                continue
+            stacked[name] = torch.stack(
+                [getattr(e, name).weight for e in self.experts], dim=0)
+        self._stacked = stacked
+        self._stacked_versions = versions
+        return stacked
+
+    def _expert_forward_padded(
+        self,
+        flat: torch.Tensor,
+        stacked: dict[str, torch.Tensor],
+        sorted_experts: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_tokens: torch.Tensor,
+        counts: torch.Tensor,
+        offsets: torch.Tensor,
+        n_tok: int,
+    ) -> torch.Tensor:
+        """一次 ``bmm`` 算完所有专家（见 ``forward`` 的性能说明）。
+
+        步骤：
+
+          1. 每个专家的 token 数不等 → padding 到 ``max_c`` 对齐
+          2. 一次性 gather 出 ``(E, max_c, d)`` 的输入张量
+          3. 三次 ``bmm``（SwiGLU 的 gate / up / down）
+          4. 乘上路由权重，scatter 回原位置
+
+        ## padding 的代价是上界可控的
+
+        浪费比例上界 = ``1 − 平均token数 / 最大token数``。负载均衡时
+        各专家 token 数接近，浪费接近 0；只有严重失衡时才变差。
+        对比之下，未 padding 的循环版本在 E 大时慢 7–60×，
+        这点浪费完全值得。
+
+        ## 空专家
+
+        某个专家一个 token 都没分到时，它的整块都是 padding（索引 0），
+        算出来的贡献被权重 0 消掉。它因此**进入了计算图**，
+        DDP 需要的"参数集合固定"自动满足 —— 这比依赖
+        ``_touch_unused_experts`` 更稳健。
+        """
+        e_count = self.n_experts
+        max_c = int(counts.max().item())
+        device = flat.device
+
+        if max_c == 0:
+            # 一个 token 都没有（退化情形）：返回零，但保持与参数的图连接
+            return flat.new_zeros(n_tok, flat.shape[-1])
+
+        # 每个专家在排序后数组里的起始位置
+        lo = offsets.unsqueeze(1)                       # (E, 1)
+        ar = torch.arange(max_c, device=device).unsqueeze(0)   # (1, max_c)
+        pos = lo + ar                                   # (E, max_c)
+        valid = ar < counts.unsqueeze(1)                # (E, max_c) bool
+        pos_clamped = pos.clamp(max=max(0, sorted_tokens.numel() - 1))
+
+        # 收集 token 的下标与路由权重；padding 位置权重置 0
+        tok_idx = sorted_tokens[pos_clamped]            # (E, max_c)
+        w = sorted_weights[pos_clamped] * valid.to(sorted_weights.dtype)
+        tok_idx = torch.where(valid, tok_idx, torch.zeros_like(tok_idx))
+
+        xt = flat[tok_idx.reshape(-1)].reshape(e_count, max_c, -1)
+
+        if "gate_proj" in stacked:
+            h = F.silu(torch.bmm(xt, stacked["gate_proj"].transpose(1, 2)))
+            h = h * torch.bmm(xt, stacked["up_proj"].transpose(1, 2))
+        else:
+            h = torch.bmm(xt, stacked["up_proj"].transpose(1, 2))
+            h = F.gelu(h)
+        h = torch.bmm(h, stacked["down_proj"].transpose(1, 2))
+        h = h * w.unsqueeze(-1)
+
+        out = torch.zeros(n_tok, h.shape[-1], dtype=h.dtype, device=device)
+        return out.index_add(0, tok_idx.reshape(-1), h.reshape(-1, h.shape[-1]))
+
     def _touch_unused_experts(
         self, counts: torch.Tensor, dtype: torch.dtype
     ) -> torch.Tensor:
@@ -1556,6 +1732,26 @@ class MoEFFN(nn.Module):
         ``dtype`` 必须显式传入并转换：bf16 autocast 下前向的激活是 bf16，
         而参数仍是 fp32，``out + fp32 的 0`` 会触发类型提升把整条残差
         路径悄悄变成 fp32 —— 数值没坏，但显存和速度都悄悄退化。
+
+        ## 性能：这里**不是**稀疏性没兑现的原因（实测排除）
+
+        我一度推断「把空手专家的全部参数拉进计算图」是「专家数越多越慢」
+        的根因，并据此改成只取第一个参数的一个元素。**实测推翻了这个推断**：
+
+            E      有 touch ms   无 touch ms   空手专家数
+            8         106.3         98.3           0
+            16        263.5        240.8           0
+            32        354.9        468.5           0
+            64        578.9        630.0           0
+            128      1247.1       1175.0           0
+
+        **空手专家恒为 0**（该循环根本没执行过），关掉它对耗时没有可测影响。
+        真正的根因在 ``forward`` 的专家循环（循环次数是 E 而非非空专家数），
+        已在那里修复。
+
+        同时这个"优化"是**错的**：只碰第一个参数会让其余参数（up/down 投影）
+        拿不到梯度，DDP 照样报错 —— ``test_moe_all_experts_receive_gradient``
+        直接把它抓了出来。所以这里必须遍历**全部参数**。
         """
         zero: torch.Tensor | None = None
         for e in range(self.n_experts):
