@@ -188,6 +188,20 @@ class ModelConfig:
     # 路由加权前的缩放系数。DeepSeek-V3 用到，用于控制路由权重的量级
     route_scale: float = 1.0
 
+    # ---- 残差流的精度模式（用于半精度训练的显存/速度对照）
+    #
+    #   "fp32"    保持既有行为：``nn.Embedding`` 的输出不被 autocast 降精度，
+    #             于是残差流从头到尾都是 fp32，autocast 只覆盖 Linear/attention
+    #             等算子**内部**。fp32 残差流更稳，但激活显存翻倍、
+    #             每个 Linear 的输入都要先转一次 dtype。
+    #   "compute" embedding 输出转到 autocast 的计算 dtype，残差流走 bf16，
+    #             这是主流大模型 bf16 训练的常规做法。
+    #
+    # 默认保持 "fp32" 是为了让新实验与项目已发表的数字**可比**——
+    # 改默认值本身不会报错，但会让跨实验的 loss 对照悄悄失去意义。
+    # 两种模式的实测差异见 `scripts/bench_residual_dtype.py`。
+    residual_dtype: str = "fp32"
+
     # ---- 内部标记：记录用户是否显式指定了这些派生字段。
     # 用于在修改配置后重新调用 __post_init__ 时正确重算默认值
     # （消融实验需要这个能力，见 __post_init__ 中的说明）。
@@ -391,6 +405,12 @@ class ModelConfig:
                     f"实际 n_shared_experts={self.n_shared_experts}"
                 )
 
+        if self.residual_dtype not in ("fp32", "compute"):
+            raise ValueError(
+                f"未知 residual_dtype: '{self.residual_dtype}'，"
+                f"可选 fp32 | compute"
+            )
+
     def recompute(self) -> "ModelConfig":
         """修改主字段后重新推导派生字段（消融实验专用）。
 
@@ -434,7 +454,26 @@ class RMSNorm(nn.Module):
         x = x.float()
         # rms = sqrt(mean(x^2))
         rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
-        return (x * rms).to(dtype) * self.weight
+        # ## 权重必须显式转成输入 dtype，否则这里会**无条件**把精度提升回 fp32
+        #
+        # ``self.weight`` 是 fp32 参数，而 ``(x * rms).to(dtype)`` 是 bf16。
+        # ``bf16 ⊗ fp32`` 的类型提升规则会让结果变成 **fp32**——
+        # 于是不管输入是什么，RMSNorm 的输出永远是 fp32。
+        #
+        # 实测（CPU autocast bf16，d_model=128）：
+        #
+        #   RMSNorm(bf16 输入)  -> float32
+        #   a * weight(fp32)    -> float32     ← 提升发生在这里
+        #   a * weight(bf16)    -> bfloat16
+        #
+        # 后果是**串联性**的：残差流只要有一处被提升成 fp32，
+        # 后面 ``bf16 分支 + fp32 残差 = fp32``，整条残差流再也回不到 bf16，
+        # 之后再怎么改别的模块都没用。
+        #
+        # 写成 ``self.weight.to(dtype)`` 对**既有路径是恒等变换**：
+        # 输入是 fp32 时 dtype 就是 fp32，转换是空操作，逐位不变。
+        # 因此它只影响「输入本来就是低精度」的情形 —— 正是我们要修的那种。
+        return (x * rms).to(dtype) * self.weight.to(dtype)
 
 
 class LayerNorm(nn.Module):
@@ -452,7 +491,8 @@ class LayerNorm(nn.Module):
         mean = x.mean(-1, keepdim=True)
         var = x.var(-1, keepdim=True, unbiased=False)
         out = (x - mean) / torch.sqrt(var + self.eps)
-        return (out.to(dtype) * self.weight + self.bias)
+        # 同 RMSNorm：权重不转 dtype 的话，bf16 输入会被提升回 fp32
+        return (out.to(dtype) * self.weight.to(dtype) + self.bias.to(dtype))
 
 
 def build_norm(cfg: ModelConfig) -> nn.Module:
@@ -1681,6 +1721,35 @@ class Transformer(nn.Module):
         b, seq_len = input_ids.shape
         x = self.embed_tokens(input_ids)
         x = self.dropout(x)
+
+        # ---- 残差流的起始 dtype
+        #
+        # ## 半精度训练下残差流一直在 fp32（实测）
+        #
+        # ``nn.Embedding`` 不在 autocast 的降精度算子列表里，输出是 fp32。
+        # 而残差相加 ``fp32 + bf16 = fp32``，RMSNorm 又保持输入 dtype
+        # （修好权重提升之后）—— 于是**整条残差流从头到尾都是 fp32**，
+        # autocast 只作用于 Linear/matmul 内部。
+        #
+        # 实测（d_model=128、3 层、CPU autocast bf16）：
+        #
+        #   embed_tokens  float32      L0.attn  bfloat16
+        #   L0.norm1      float32      L0.ffn   bfloat16
+        #   L0.block_out  float32  ← 残差流没被 autocast 覆盖
+        #   L1.block_out  float32      L2.block_out  float32
+        #
+        # 这不是"错"，但**是一处没有写下来的行为**，而且代价不小：
+        # 残差流的激活显存翻倍，每个 Linear 前都要做一次 fp32→bf16 转换。
+        # ``residual_dtype="compute"`` 在这里把起点转成计算 dtype，
+        # 让残差流真正走半精度。默认保持 fp32 以维持与既有实验数字的可比性。
+        #
+        # 注意：只改这里**不够**。若 RMSNorm 仍把 fp32 权重乘回输入端，
+        # 残差流会在第一层就被提升回 fp32 —— 那种"改了却没生效"的情形
+        # 用 ``tests/test_precision.py`` 的钩子断言拦住。
+        if self.cfg.residual_dtype == "compute":
+            compute_dtype = autocast_compute_dtype(x.device)
+            if compute_dtype is not None and x.dtype != compute_dtype:
+                x = x.to(compute_dtype)
 
         # 位置嵌入（仅 learned 模式需要加到输入上）
         if self.pos_embed is not None:
