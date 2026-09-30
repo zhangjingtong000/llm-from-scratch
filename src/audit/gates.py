@@ -963,3 +963,163 @@ def gate_g1_kv_cache_consistency(
         f"相对偏差 {d:.3e} 超出容差 {tolerance:.0e}——"
         f"cache 的位置或写入有误（错误 offset 实测约 0.573）",
     )
+
+
+# ================================================================ G5：指标语义
+#
+# 下面三条 gate 来自 2026-09-30 夜在推测解码上发现的**测量学问题**。
+# 它们的共同点：都源于「把两个不同的东西当成同一个」，
+# 而且**都不报错**，只在结论里留下隐性偏差。
+#
+# 与 SF-17（协议敏感性）同类，但针对的是**指标本身的语义**，
+# 而不是测量方法的选择。
+#
+# 详见 `reports/推测解码_测量方法学.md`。
+
+
+def gate_g5_metric_independence(
+    agreement: float,
+    alpha: float,
+    *,
+    claimed_equivalent: bool,
+    tolerance: float = 0.10,
+) -> GateResult:
+    """一致率与接受率 α **不是同一个量**，不能互相推算。
+
+    对应 2026-09-30 夜的发现：报告曾写「α=0.607 与一致率 0.6549
+    **吻合**，两个独立测量互相印证」——这是把未验证的等价关系
+    当成了事实。
+
+    严格地说：
+
+        一致率 = P( argmax q == argmax p )    ← 只看两个分布的**众数**
+        α      = Σ_x min(p(x), q(x))          ← 看 p 与 q 的**整个形状**
+
+    `scripts/probe_hitrate_hypothesis.py` 构造出反例：
+    一致率恒为 1 时 α 的跨度可达 **0.8557**；
+    「错过众数但分布接近」的 α 反超「命中众数但分布差」**12 倍**
+    （0.9764 vs 0.0790）。
+
+    判据**不是**「两者必须接近」（它们本来就可以差很远），
+    而是：**当报告声称两者等价时，必须给出直接测得的 α**。
+    本 gate 的作用是把这句话变成可检查的条件。
+
+    Args:
+        agreement: 一致率（仅用于报告，不参与判据）
+        alpha: **直接测得**的接受率
+        claimed_equivalent: 报告是否声称「一致率可推算/印证 α」
+        tolerance: 允许的差距（仅用于提示，不用于放行）
+    """
+    if claimed_equivalent:
+        return _fail(
+            "G5", "metric_independence",
+            f"报告声称一致率（{agreement:.4f}）与 α（{alpha:.4f}）互相印证，"
+            f"但两者不是同一个量：一致率只看众数，α 看整个分布。"
+            f"反例：一致率恒为 1 时 α 跨度可达 0.8557。"
+            f"要么给出直接测得的 α，要么改写措辞。",
+        )
+    gap = abs(agreement - alpha)
+    note = "（差距大是正常的，两者本就不同）" if gap > tolerance else ""
+    return _ok(
+        "G5", "metric_independence",
+        f"一致率 {agreement:.4f} 与直接测得的 α {alpha:.4f} 分别报告，"
+        f"未声称等价{note}",
+    )
+
+
+def gate_g5_control_stability(
+    control_values: Sequence[float],
+    budgets: Sequence[float],
+    *,
+    crosses_budgets: bool,
+) -> GateResult:
+    """对照组水平随训练量显著变化时，**禁止跨档比较比值**。
+
+    对应 2026-09-30 夜的发现（`probe_control_drift.py`）：
+
+        训练充分的 0.1B（80M tokens）  跨位置一致率 0.0422
+        本项目 4M tokens                          0.2800
+        本项目 2M tokens                          0.4783
+
+    **训练越充分，对照越低。** 原因是训练不足的模型输出接近均匀，
+    相邻位置的 argmax 碰巧容易相同。
+
+    后果：`MTP / 对照` 这个比值**只在同一训练量内有效**。
+    跨档比较会把"对照变差"误读成"MTP 变好"。
+
+    Args:
+        control_values: 对照组在各训练量下的值
+        budgets: 对应的训练量（仅用于提示）
+        crosses_budgets: 报告是否做了跨档比较
+    """
+    vals = [float(v) for v in control_values]
+    if len(vals) < 2:
+        return _ok("G5", "control_stability",
+                   "只有一个训练量，不涉及跨档比较")
+    lo, hi = min(vals), max(vals)
+    spread = hi - lo
+    if spread <= 0.05:
+        return _ok("G5", "control_stability",
+                   f"对照组在 {len(vals)} 档训练量间变化仅 {spread:.4f}，"
+                   f"可视为稳定基准")
+    if crosses_budgets:
+        return _fail(
+            "G5", "control_stability",
+            f"对照组随训练量变化 {spread:.4f}"
+            f"（{lo:.4f}–{hi:.4f}），却做了跨档比较。"
+            f"训练不足的模型输出接近均匀，相邻位置 argmax 容易碰巧相同，"
+            f"所以对照会随训练下降 —— 跨档比比值会把「对照变差」"
+            f"误读成「MTP 变好」。只应在**同一训练量内**做配对比较。",
+        )
+    return _ok(
+        "G5", "control_stability",
+        f"对照组随训练量变化 {spread:.4f}（{lo:.4f}–{hi:.4f}），"
+        f"报告未做跨档比较 —— 正确用法",
+    )
+
+
+def gate_g5_lambda_zero_is_not_off(
+    n_mtp_depths: int,
+    mtp_loss_weight: float,
+    *,
+    claims_disabled: bool,
+) -> GateResult:
+    """``λ=0`` **不等于**关闭 MTP，而是"挂着一层不训练的模块"。
+
+    对应 2026-09-30 夜的发现（`probe_lambda_zero_trap.py`）：
+
+        loss = ce1 + 0.0 * ce2
+
+    `0.0 * ce2` 不是"跳过这一项"，而是让**整条梯度路径归零** ——
+    包括 `ce2` 内部深度模块自己的参数。实测：
+
+        λ=0    时 V.weight.grad 绝对值之和 = 0.000000e+00
+        λ=0.01 时 V.weight.grad 绝对值之和 ≠ 0
+
+    这**独立复现了** `ModelConfig._resolve_derived` 里那条校验
+    所描述的现象（"MTP 模块的参数拿不到任何梯度，等于白挂一层参数"）。
+
+    本 gate 守的是**实验设计**层面：做 λ 扫描时不能拿 λ=0 当基准，
+    基准应当是"完全不建 MTP 模块"。
+
+    Args:
+        n_mtp_depths: 深度数
+        mtp_loss_weight: λ
+        claims_disabled: 报告是否把 λ=0 称为"关闭 MTP"
+    """
+    if n_mtp_depths <= 0:
+        return _ok("G5", "lambda_zero_is_not_off",
+                   "深度数为 0 —— 这才是真正的「关闭 MTP」")
+    if mtp_loss_weight > 0:
+        return _ok("G5", "lambda_zero_is_not_off",
+                   f"λ={mtp_loss_weight:g} > 0，深度模块正常参与训练")
+    if claims_disabled:
+        return _fail(
+            "G5", "lambda_zero_is_not_off",
+            f"报告把 λ=0（深度数={n_mtp_depths}）称为「关闭 MTP」，"
+            f"但实际上建了模块却不训练它 —— `0.0 * ce2` 会让整条梯度"
+            f"路径归零（实测 V.weight.grad 恒为 0）。"
+            f"真正的「关闭」是 n_mtp_depths=0。",
+        )
+    return _ok("G5", "lambda_zero_is_not_off",
+               f"λ=0 且深度数={n_mtp_depths} —— 报告未把它称为「关闭」")

@@ -35,6 +35,9 @@ from .gates import (  # noqa: F401
     gate_g4_lr_schedule_honored,
     gate_g5_protocol_declared,
     gate_g5_protocol_sensitivity,
+    gate_g5_control_stability,
+    gate_g5_lambda_zero_is_not_off,
+    gate_g5_metric_independence,
 )
 
 __all__ = [
@@ -62,4 +65,7 @@ __all__ = [
     "gate_g4_lr_schedule_honored",
     "gate_g5_protocol_declared",
     "gate_g5_protocol_sensitivity",
+    "gate_g5_metric_independence",
+    "gate_g5_control_stability",
+    "gate_g5_lambda_zero_is_not_off",
 ]
