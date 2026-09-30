@@ -2013,6 +2013,39 @@ class MTPModule(nn.Module):
     def logits(self, h: torch.Tensor, lm_head: nn.Module) -> torch.Tensor:
         return lm_head(self.norm_out(h))
 
+    @torch.no_grad()
+    def draft_step(
+        self,
+        hidden: torch.Tensor,
+        next_token: int,
+        embed_tokens: nn.Module,
+        lm_head: nn.Module,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """单步自草稿：给定主干在位置 i 的隐藏状态与位置 i+1 的 token，
+        返回位置 i+2 的 logits。
+
+        ## 为什么草稿能力要放在 MTPModule 上而不是推理模块里
+
+        它需要三个别人拿不到的东西：``norm_h`` / ``norm_e`` / ``proj``
+        这套融合投影、自己的 ``block``、以及主干的 ``lm_head``。
+        放在这里，推理侧只需调一个方法；放在推理侧就要把内部结构
+        复刻一遍 —— 那样主干一改、草稿路径就悄悄跟不上了。
+
+        ## 这里只做**单步**
+
+        深度 0 预测 ``t_{i+2}``。要连猜 k 个必须自回归地把自己的输出
+        接回去，误差逐级累积。本项目先只做单步草稿，把它当作
+        「比独立小模型更准的一步预测」，而不是 k 步的全权草稿 ——
+        多步的 α 衰减需要单独验证，不能假定。
+        """
+        x = torch.tensor([[next_token]], dtype=torch.long,
+                         device=hidden.device)
+        emb = embed_tokens(x)
+        h, _ = self.forward(hidden, emb, cos, sin, None, None, False)
+        return self.logits(h, lm_head)[:, -1, :]
+
 
 # ================================================================ 完整模型
 class Transformer(nn.Module):

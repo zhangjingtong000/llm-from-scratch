@@ -202,6 +202,102 @@ def residual_distribution(p: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
     return r / s
 
 
+# ================================================================ MTP 自草稿
+class MTPDrafter:
+    """把 MTP 深度包装成「草稿模型」，供推测解码使用。
+
+    ## 为什么要单独写一个适配器
+
+    ``SpeculativeDecoder`` 要求草稿模型有两个东西：``cfg.vocab_size``
+    与 ``__call__(ids, kv_caches=..., use_cache=..., offset=...)``
+    加一个 ``cache_len``。MTP 深度两者都不直接满足：
+
+      - 它不是一个 ``Transformer``，没有自己的 ``cfg``、``lm_head``、
+        KV cache —— 它**共享**主干的全部权重与输出头
+      - 它的输入不是 token，而是「主干在位置 i 的隐藏状态」+
+        「位置 i+1 的 token embedding」
+
+    所以这里把它包一层，对外表现得像一个模型，对内走 MTP 的真实路径。
+
+    ## 实测前提（见 架构升级_QKNorm与推测解码.md §4.2）
+
+    同一配置、同一预算下训练两个模型，测量「深度 1 的预测」与
+    「目标 next-token 分布」的接近程度：
+
+        深度1 一致率 0.6549   对照（主干直接预测 t_{i+2}）0.2089
+        深度1 KL     0.1174   对照 KL                          1.4865
+
+    而独立训练的小 checkpoint 做草稿时 α 只有 0.10–0.42。
+    MTP 深度的一致率是那个上限的 1.56 倍 —— 前提成立。
+
+    ## 但加速比仍未确定
+
+    深度模块含**一层完整的 transformer block**（含独立注意力），
+    前向成本不低：
+
+        净加速 = tok/前向 ÷ (1 + 深度前向比 × 深度成本)
+
+    α 从 0.42 提到 0.65 把 ``tok/前向`` 从约 1.4 提到约 2.2，
+    但深度成本必须实测。**本适配器只负责把路走通，不预设它一定更快。**
+
+    ## 一个必须注意的语义差别
+
+    MTP 深度 k 预测的是 ``t_{i+k+1}``，而 ``SpeculativeDecoder`` 期望
+    草稿模型给出「下一个 token」的分布。这里只包装**深度 0**（即
+    ``mtp[0]``），它预测 ``t_{i+2}`` —— 也就是「给定 h_i 与 t_{i+1}」
+    时再往后一个 token。
+
+    要让它在推测解码里连猜 k 个，必须自回归地把它自己的输出接回去：
+    第一次用真实的主干隐状态，之后用深度模块自己算出的隐状态。
+    这会逐级累积误差 —— 也正是为什么本实现**只做深度 0 的草稿**，
+    把它当作"比独立小模型更准的单步草稿"，而不是当作 k 步的全权草稿。
+    """
+
+    def __init__(self, model: Transformer) -> None:
+        if not model.mtp:
+            raise ValueError(
+                "该模型的 n_mtp_depths == 0，没有 MTP 深度可作草稿。"
+                "构造时请传 n_mtp_depths >= 1。"
+            )
+        self.model = model
+        self.module = model.mtp[0]
+        self.cfg = model.cfg           # 共享词表与配置
+        self.device = next(model.parameters()).device
+
+    # ---- SpeculativeDecoder 需要的两个接口
+    def __call__(self, input_ids, kv_caches=None, use_cache=False, offset=0):
+        raise NotImplementedError(
+            "MTPDrafter 不能按 token 直接前向 —— 它的输入是主干的隐藏状态。"
+            "推测解码走 draft_step() 这条专用路径（见 generate_with_mtp）。"
+        )
+
+    def cache_len(self, caches) -> int:
+        return 0
+
+    @torch.no_grad()
+    def draft_step(
+        self,
+        hidden: torch.Tensor,
+        next_token: int,
+        cos: torch.Tensor | None = None,
+        sin: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """转发到 ``MTPModule.draft_step``（真正的实现放在模型侧）。
+
+        推理侧只做转发：草稿能力需要 ``norm_h`` / ``norm_e`` / ``proj``
+        与主干的 ``lm_head``，这些只有模型自己知道。放在这里复刻一遍，
+        主干一改草稿路径就会悄悄跟不上。
+        """
+        return self.module.draft_step(hidden, next_token,
+                                      self.model.embed_tokens,
+                                      self.model.lm_head, cos, sin)
+
+    def q_distribution(self, logits: torch.Tensor, temperature: float,
+                       top_k: int | None, top_p: float | None
+                       ) -> torch.Tensor:
+        return sampling_distribution(logits, temperature, top_k, top_p)[0]
+
+
 # ================================================================ 解码器
 class SpeculativeDecoder:
     """用一个小模型做草稿、大模型做验证的推测解码器。
