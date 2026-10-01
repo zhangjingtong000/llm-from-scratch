@@ -121,6 +121,25 @@ class ModelConfig:
     n_mtp_depths: int = 0
     mtp_loss_weight: float = 0.1
 
+    # 多个 MTP 深度是否**共享同一个模块的权重**。
+    #
+    # ## 为什么会有这个选项（2026-10-02，按要求检索近期资料后加入）
+    #
+    # 本项目实测：MTP 的接受率 α **随草稿长度 k 下降**
+    # （k=1 → 0.607，k=2 → 0.441，k=4 → 0.250）。原因是每个深度
+    # 只在自己那个**固定 offset** 上训练过，却在推理时要连续自回归。
+    #
+    # NVIDIA 的 Nemotron 3 Super（2026）用**共享权重 + 递归应用**
+    # 来处理这个不匹配：训练两层 MTP 但共享参数，推理时把同一个
+    # 模块反复套用，于是"训练见过的"与"推理要做的"更接近。
+    #
+    # 来源：Raschka, *LLM Architecture Gallery — MTP*（2026），
+    # 见 `reports/2026现状核对_MTP_QKNorm_MoE.md` §1.3。
+    #
+    # **默认 False** = 本项目此前的行为（每个深度独立），
+    # 这样开关一开一关就能做对照，不改变已有结果。
+    mtp_share_weights: bool = False
+
     # ---- 架构变体开关（消融实验用）
     norm_type: str = "rmsnorm"        # rmsnorm | layernorm
     norm_position: str = "pre"        # pre | post
@@ -2093,9 +2112,24 @@ class Transformer(nn.Module):
 
         # 多 token 预测的额外深度。共享 lm_head（不额外增加输出头参数），
         # 因此参数量增量只有「投影 + 每深度一层 block」。
-        self.mtp = nn.ModuleList(
-            [MTPModule(cfg) for _ in range(cfg.n_mtp_depths)]
-        )
+        #
+        # `mtp_share_weights=True` 时只建**一个** MTPModule，
+        # 但把它在 ModuleList 里重复 n_mtp_depths 次 ——
+        # ModuleList 允许同一个模块出现多次，于是前向会自动复用
+        # 同一份参数（不是复制），且 `state_dict` 只存一份。
+        #
+        # **为什么用重复而不是改前向**：这样 `self.mtp` 的结构
+        # （长度、索引方式）与不共享时完全一致，
+        # `_mtp_losses` / `draft_step` / 参数统计都不用改。
+        if cfg.n_mtp_depths > 0 and cfg.mtp_share_weights:
+            shared = MTPModule(cfg)
+            self.mtp = nn.ModuleList(
+                [shared for _ in range(cfg.n_mtp_depths)]
+            )
+        else:
+            self.mtp = nn.ModuleList(
+                [MTPModule(cfg) for _ in range(cfg.n_mtp_depths)]
+            )
 
         self.apply(self._init_weights)
         # 残差路径的缩放初始化：按层数缩放输出投影，稳定深层训练
