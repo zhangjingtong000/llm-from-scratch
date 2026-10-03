@@ -52,11 +52,23 @@
   "device": "cuda",
   "out_dir": "experiments/checkpoints",
   "_expected": {
-    "note": "以下为启动前的预估。跑完后必须替换为实测值，预估与实测的差异要如实记录。",
-    "elapsed_hours_estimate": "13–17",
-    "elapsed_basis": "81.3M 实测稳态吞吐：无 MTP 4883 token/s、MTP 6386 token/s。300M / 4883 = 17.1 h；300M / 6386 = 13.1 h。报告 §七 此前用的 9,709 token/s 偏高——那个数字来自 20 步短测（throughput-test_result.json 实测 8994 token/s），不是全量训练的稳态。",
-    "n_params_estimate": 109529856,
-    "checkpoint_count": 36,
-    "disk_estimate_gb": 45
+    "note": "启动前预估与实测并列。预估记录当时的推理，实测记录真实结果——两者的差异本身就是信息，所以不要只留一份。",
+    "pre_run": {
+      "elapsed_hours_estimate": "13–17",
+      "basis": "当时手上只有 81.3M 那轮的稳态吞吐（无 MTP 4883、MTP 6386 token/s），据此 300M / 4883 = 17.1 h、300M / 6386 = 13.1 h。",
+      "n_params_estimate": 109529856,
+      "checkpoint_count": 36,
+      "disk_estimate_gb": 45
+    },
+    "measured": {
+      "status": "训练跑到 step 7620 / 18310（41.6%）时因用户要用电脑而暂停，未跑完；最后检查点为 step7500。",
+      "tokens_per_sec": "约 9100（独跑，step 10–30）→ 约 7460（与 cc-v3-ext 语料清洗并行后稳定）",
+      "sec_per_step": 2.196,
+      "elapsed_hours_full_estimate": 11.2,
+      "checkpoint_size_mb": 1253.6,
+      "checkpoint_36_total_gb": 44.1,
+      "correction_throughput": "报告 §七 的 9,709 token/s 与 8.6 小时是可信的，实测稳态就在 7,457–9,121 之间。真正异常的是官方 81.3M 那轮的 4,883 token/s（那轮机器状态差）。先前判断「9,709 来自短测、偏高」是错的。",
+      "correction_disk": "reports/08_缺口与风险.md 第 189 行写「300M 按 500 步存检查点约 15.1 GB」，实测单个检查点 1253.6 MB × 36 = 44.1 GB，低估约 3 倍。"
+    }
   }
 }
