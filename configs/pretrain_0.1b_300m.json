@@ -61,12 +61,21 @@
       "disk_estimate_gb": 45
     },
     "measured": {
-      "status": "训练跑到 step 7620 / 18310（41.6%）时因用户要用电脑而暂停，未跑完；最后检查点为 step7500。",
-      "tokens_per_sec": "约 9100（独跑，step 10–30）→ 约 7460（与 cc-v3-ext 语料清洗并行后稳定）",
-      "sec_per_step": 2.196,
-      "elapsed_hours_full_estimate": 11.2,
+      "status": "已完成：18310/18310 步，跑满 299,991,040 token（与预算精确相等）。",
+      "final_loss": 3.2160168051719666,
+      "baseline_final_loss_81m3": 3.6303667068481444,
+      "final_loss_delta_vs_baseline": -0.4143,
+      "tokens_seen": 299991040,
+      "tokens_per_param": 2.74,
+      "elapsed_sec_last_leg": 18529.0,
+      "sec_per_step": 2.72,
+      "throughput_note": "result.json 里的 tokens_per_sec=16,190 是**虚高**的：pretrain.py 用 tokens_seen / elapsed_sec 计算，而续训时前者是累计值（300M）、后者只是本轮（18,529 s）。实测每步约 2.7 s，约 6,000 token/s。这个数字不要直接引用。",
+      "peak_mem_mb": 3096.84,
+      "peak_mem_reserved_mb": 3696.0,
+      "checkpoint_count": 36,
       "checkpoint_size_mb": 1253.6,
-      "checkpoint_36_total_gb": 44.1,
+      "final_model": "experiments/checkpoints/0.1b-300m.pt（418 MB）",
+      "interruptions": "本 run 被中断两次并都成功续训：① resume 的 RNG 恢复在 CUDA 上必然崩溃（已修，提交 9c5e1ab）；② 用户为散热重启机器。两次都靠 step 检查点恢复，最多损失 500 步。这也顺带证明「可续训」从口头承诺变成了被真实走过的路径。",
       "correction_throughput": "报告 §七 的 9,709 token/s 与 8.6 小时是可信的，实测稳态就在 7,457–9,121 之间。真正异常的是官方 81.3M 那轮的 4,883 token/s（那轮机器状态差）。先前判断「9,709 来自短测、偏高」是错的。",
       "correction_disk": "reports/08_缺口与风险.md 第 189 行写「300M 按 500 步存检查点约 15.1 GB」，实测单个检查点 1253.6 MB × 36 = 44.1 GB，低估约 3 倍。"
     }
