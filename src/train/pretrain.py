@@ -559,19 +559,45 @@ def capture_rng_state(rng) -> dict:
     return state
 
 
+def _to_cpu(t):
+    """把张量移到 CPU；对非张量（如 numpy 的 state dict）原样返回。
+
+    checkpoint 是用 ``torch.load(..., map_location=device)`` 读进来的，
+    目的是让**优化器状态**直接落在 GPU 上（AdamW 用 ``fused=True``，
+    状态留在 CPU 会出问题）。但这一步会把 checkpoint 里的**所有**张量
+    一起搬到 GPU，其中就包括本应是 CPU ByteTensor 的 RNG 状态。
+    """
+    return t.cpu() if hasattr(t, "cpu") else t
+
+
 def restore_rng_state(state: dict, rng) -> list[str]:
     """恢复随机源状态。
 
     Returns:
         未能恢复的随机源名称列表（非空即意味着采样序列会分叉）。
+
+    ## 为什么要显式 ``.cpu()``
+
+    ``torch.set_rng_state`` 只接受 **CPU** 的 ByteTensor。而上面说的
+    ``map_location=device`` 会把 RNG 状态也映射到 CUDA，于是恢复时抛
+
+        TypeError: RNG state must be a torch.ByteTensor
+
+    实测（2026-10-03）：0.1b-300m 从 step7500 续训时正是在这里崩溃——
+    权重恢复成功（111/111 张量）、优化器状态也恢复成功（110 个参数
+    状态），只有 RNG 这一步炸掉。
+
+    这条路径此前从未被跑到过：之前每一轮训练都是从头开始，没有一次
+    真的 resume 过。也就是说「可续训」这个承诺一直只是**看起来**成立。
     """
     missing: list[str] = []
     if "torch" in state:
-        torch.set_rng_state(state["torch"])
+        torch.set_rng_state(_to_cpu(state["torch"]))
     else:
         missing.append("torch")
     if "cuda" in state and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(state["cuda"])
+        torch.cuda.set_rng_state_all(
+            [_to_cpu(s) for s in state["cuda"]])
     elif "cuda" not in state:
         missing.append("cuda")
     if "numpy" in state and rng is not None:
