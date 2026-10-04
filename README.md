@@ -46,31 +46,39 @@ python scripts/verify_reproducibility.py
 
 | 指标 | 数值 |
 | --- | --- |
-| 实验记录 | **288 个** |
+| 实验记录 | **420 个** |
 | **负结果** | **102 条** |
 | **被推翻的假设** | **73 条** |
-| 报告文档 | 74 份 |
+| 报告文档 | 10 份 + 91 份归档原件 |
 | 图表 | 16 张 |
-| 代码 | 230 个文件，**65,791 行** |
+| 代码 | 370 个文件，**99,000 行** |
+| 单元测试 | 363 项，全部通过 |
+| CI | 11 层，全部通过 |
+
+> 规模数字以 `scripts/count_project_assets.py` 为准；
+> 计数器与手动统计的口径差异见 `reports/archive/计数口径说明.md`。
 
 ## 模块与实验分布
 
 | 模块 | 实验数 |
 | --- | --- |
+| `pipeline` | 127 |
 | `contamination` | 36 |
 | `findings` | 36 |
-| `architecture` | 32 |
+| `architecture` | 34 |
 | `memory-sweep` | 24 |
 | `clean` | 17 |
+| `silent-failure` | 17 |
 | `posttrain` | 16 |
-| `silent-failure` | 14 |
 | `posttrain-rlvr` | 13 |
 | `arch-ablation` | 12 |
 | `pretrain` | 12 |
-| `tokenize` | 9 |
+| `tokenize` | 11 |
 | `scaling` | 8 |
+| `engineering` | 8 |
 | `dedup` | 7 |
 | `kernel` | 7 |
+| `posttrain-sft` | 6 |
 | `posttrain-sft` | 6 |
 | `engineering` | 6 |
 | `findings-agent` | 4 |
