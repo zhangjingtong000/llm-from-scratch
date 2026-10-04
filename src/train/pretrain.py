@@ -429,7 +429,13 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         # ---- 日志
         if step % cfg.log_interval == 0:
             elapsed = time.perf_counter() - t0
-            tps = tokens_seen / max(elapsed, 1e-6)
+            # 分子必须用**本轮新增**的 token，而不是累计的 tokens_seen。
+            #
+            # 续训时 tokens_seen 从 checkpoint 里的累计值接着涨（可能已经是
+            # 上亿），而 elapsed 只统计本轮 —— 两者相除会把吞吐算高几倍。
+            # 实测：300M 那轮续训报了 16,190 tok/s，而每步约 2.7 s 对应的
+            # 真实值是约 6,000。这个数字没人核对的话会直接被当成吞吐引用。
+            tps = (tokens_seen - tokens_seen_init) / max(elapsed, 1e-6)
             mem_mb = (torch.cuda.max_memory_allocated() / 1024**2
                       if device.type == "cuda" else 0)
             history["step"].append(step)
@@ -520,7 +526,11 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         "train_loss_mean": running_loss / max(loss_count, 1),
         "tokens_seen": tokens_seen,
         "elapsed_sec": elapsed,
-        "tokens_per_sec": tokens_seen / max(elapsed, 1e-6),
+        # 吞吐的分母是本轮 token 数（见上面 Line ~432 的说明）。同时把
+        # 「本轮跑了多少 token」单独记一份，否则下游拿到 tokens_per_sec
+        # 和 tokens_seen 无法判断这个吞吐对应多大的一段。
+        "tokens_this_run": tokens_seen - tokens_seen_init,
+        "tokens_per_sec": (tokens_seen - tokens_seen_init) / max(elapsed, 1e-6),
         "peak_mem_mb": peak_mem,
         "peak_mem_reserved_mb": reserved_mem,
         "history": history,
@@ -531,8 +541,11 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         print("\n[训练完成]")
         print(f"  最终评估损失: {final_eval:.4f}")
         print(f"  已见 token:   {tokens_seen:,} ({tokens_seen/1e6:.1f}M)")
+        print(f"  本轮 token:   {tokens_seen - tokens_seen_init:,}")
         print(f"  耗时:         {elapsed:.1f}s ({elapsed/60:.1f} 分钟)")
-        print(f"  吞吐:         {tokens_seen/max(elapsed,1e-6):,.0f} tokens/s")
+        print(f"  吞吐:         "
+              f"{(tokens_seen - tokens_seen_init)/max(elapsed,1e-6):,.0f} "
+              f"tokens/s（按本轮 token 计）")
         print(f"  峰值显存:     {peak_mem:.0f} MB (reserved {reserved_mem:.0f} MB)")
 
     return result
