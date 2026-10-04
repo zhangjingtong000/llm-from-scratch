@@ -56,7 +56,16 @@ def load_pretrained(
         verbose: 是否打印加载信息
 
     Returns:
-        (model, tokenizer 或 None, 元信息字典)
+        (model, tokenizer 或 None, 元信息字典)。
+        tokenizer 只有在**没有传** `tokenizer_path` 时才是 None；
+        传了却加载不到会抛错，不会静默返回 None。
+
+    Raises:
+        FileNotFoundError: checkpoint 或 tokenizer 路径不存在。
+            刻意对两者一视同仁——原实现对 tokenizer **静默跳过**，
+            导致调用方拿到 None 后在很远处才崩，且报错看不出真实原因。
+        ValueError: checkpoint 里缺模型配置或权重。
+        RuntimeError: state_dict 不匹配，或词表与模型配置不一致。
     """
     ckpt_path = Path(checkpoint_path)
     if not ckpt_path.exists():
@@ -121,21 +130,56 @@ def load_pretrained(
                   f"（多为 RoPE 缓存，可忽略）")
 
     # ---- 加载 tokenizer
+    #
+    # ## 为什么路径不存在时必须抛错，而不是留 `tok=None`
+    #
+    # 原实现是 `if tp.exists(): tok = BPETokenizer.load(tp)`——
+    # **路径不存在时静默跳过**，`tok` 保持 None 一路传给调用方。
+    #
+    # 后果实测（2026-10-04）：`generate.py` 传错文件名后，
+    # 模型正常加载、打印出配置与参数量、看起来一切就绪，
+    # 然后崩在离现场很远处：
+    #
+    #     AttributeError: 'NoneType' object has no attribute 'special_to_id'
+    #
+    # 这条报错**完全看不出是「文件不存在」**——它指向的是
+    # 一个使用未初始化变量的错误，会把排查引向错误方向。
+    #
+    # 这与本项目反复记录的那类静默失效同形：
+    # **失败被降级成 None，真实原因在传播中丢失。**
+    # 调用方拿到的不是"加载失败"，而是一个看起来合法、
+    # 用起来才炸的对象。
+    #
+    # 所以调用方一旦显式传了 `tokenizer_path`，就说明它**需要**
+    # tokenizer：此时加载不了必须当场报错，并给出可操作的信息
+    # （路径 + 该目录下实际有什么）。
     tok = None
     if tokenizer_path is not None:
         from tokenizer.bpe import BPETokenizer
         tp = Path(tokenizer_path)
-        if tp.exists():
-            tok = BPETokenizer.load(tp)
-            if verbose:
-                print(f"       Tokenizer: 词表 {tok.vocab_size:,}")
+        if not tp.exists():
+            near = ""
+            if tp.parent.exists():
+                siblings = sorted(p.name for p in tp.parent.glob("*.json"))
+                if siblings:
+                    near = f"；该目录下有：{siblings[:8]}"
+                else:
+                    near = f"；该目录 {tp.parent} 下没有任何 .json"
+            else:
+                near = f"；目录 {tp.parent} 本身不存在"
+            raise FileNotFoundError(
+                f"tokenizer 不存在: {tp}{near}"
+            )
+        tok = BPETokenizer.load(tp)
+        if verbose:
+            print(f"       Tokenizer: 词表 {tok.vocab_size:,}")
 
-            # 校验词表一致性
-            if tok.vocab_size != model_cfg.vocab_size:
-                raise RuntimeError(
-                    f"Tokenizer 词表 ({tok.vocab_size}) 与模型配置 "
-                    f"({model_cfg.vocab_size}) 不一致"
-                )
+        # 校验词表一致性
+        if tok.vocab_size != model_cfg.vocab_size:
+            raise RuntimeError(
+                f"Tokenizer 词表 ({tok.vocab_size}) 与模型配置 "
+                f"({model_cfg.vocab_size}) 不一致"
+            )
 
     # ---- 元信息
     meta = {
