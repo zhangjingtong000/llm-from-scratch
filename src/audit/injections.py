@@ -806,6 +806,279 @@ def _build_i14() -> Injection:
     )
 
 
+# ================================================================ 盲测组 第二轮
+#
+# ## 为什么要开第二轮
+#
+# 第一轮的 I11–I14 已经**不再是未知变异**了：盲测暴露的三个空白
+# （I12/I13/I14）后来都补了 gate（见 `RECHECK_CHECKS`，复检 14/14）。
+# 拿它们继续报「盲测检出率」等于反复测同一批记忆。
+#
+# 所以这一轮重新设计 8 个**从未出现过的真实静默失效**，
+# 仍然守同一条纪律：**只用现有 25 条 gate 去抓，不为它们写 gate**。
+#
+# ## 设计上没有刻意挑「抓不到的」
+#
+# 其中 **I20 是对照组**：它落在 `gate_g2_supervision_coverage` 的职责内，
+# 现有 gate 应该抓得到。对照组的用途是**验证注入构造本身有效**——
+# 如果连 I20 都漏检，那说明是注入写得不对，而不是 gate 集有空白。
+# 没有这个对照，一个「0/8」无法区分「真的没覆盖」和「注入是假的」。
+#
+# ## 预期
+#
+# 7 个漏检 + I20 检出。**漏检的那 7 个就是当前 gate 集的覆盖空白**，
+# 每个都在 `note` 里写明了「若要补 gate，应该检查什么」。
+
+def _build_i15() -> Injection:
+    """梯度累积的 loss 缩放没有随 `grad_accum_steps` 生效。
+
+    ## 为什么静默
+
+    `loss = loss / grad_accum_steps` 漏掉之后：
+
+      - 除法本身合法，不抛异常
+      - 形状全对、backward 正常
+      - loss 曲线**同样平滑**，只是数值整体偏大
+      - 唯一后果是**有效学习率放大了 8 倍**
+
+    与 I12 同族（配置对、代码也对，只是代码没读那个配置），
+    但表现形式不同：I12 是 lr 序列本身退化成常数，
+    这里 **lr 序列完全正确**，错的是梯度尺度。
+    """
+    return Injection(
+        id="I15", layer="L4", mechanism=["B5"],
+        title="梯度累积的 loss 缩放未生效（有效 lr ×8）",
+        claims="所有与有效学习率相关的结论（收敛速度、最优 lr、跨 batch 可比性）",
+        reference={"declared_grad_accum": 8, "declared_loss_scale": 0.125,
+                   "observed_loss_scale": 0.125, "effective_lr": 3.0e-4},
+        injected={"declared_grad_accum": 8, "declared_loss_scale": 0.125,
+                  "observed_loss_scale": 1.0, "effective_lr": 2.4e-3},
+        silence={
+            "no_exception": True,
+            "training_runs": True,
+            "final_loss_plausible": True,
+            "_note": "loss 整体偏大 8 倍但仍平滑下降；lr 序列、"
+                     "参数形状、梯度范数全部合法",
+        },
+        checks=[],   # 无「声明的缩放 vs 实际缩放」检查
+        note="暴露空白：无「有效学习率 = lr × loss 缩放 ÷ 累积步数」类断言",
+    )
+
+
+def _build_i16() -> Injection:
+    """weight decay 被应用到了 RMSNorm 的权重与 bias。
+
+    惯例是只对矩阵类参数衰减、排除 norm/bias。漏掉排除之后
+    没有任何形状或数值异常，只是 norm 权重被持续拉向 0。
+    """
+    return Injection(
+        id="I16", layer="L4", mechanism=["B5"],
+        title="weight decay 未排除 RMSNorm 权重与 bias",
+        claims="所有涉及正则化的结论（过拟合程度、wd 超参选择）",
+        reference={"wd_matrix_params": 0.1, "wd_norm_params": 0.0,
+                   "n_excluded_tensors": 26},
+        injected={"wd_matrix_params": 0.1, "wd_norm_params": 0.1,
+                  "n_excluded_tensors": 0},
+        silence={
+            "no_exception": True,
+            "training_runs": True,
+            "shapes_valid": True,
+            "_note": "优化器照常更新；loss 曲线看不出差别，"
+                     "norm 权重被缓慢拉小，收敛点悄悄偏移",
+        },
+        checks=[],   # 无 optimizer param group 的成员审计
+        note="暴露空白：无「param group 是否排除 norm/bias」的成员检查",
+    )
+
+
+def _build_i17() -> Injection:
+    """评估时模型没有切到 `eval()`，dropout 仍然生效。
+
+    ## 可观测的判据是什么
+
+    正确实现下**同一份输入重复评估必须逐位相同**。dropout 生效时
+    重复评估的方差 > 0 —— 这是唯一可靠的信号，
+    而 loss 只会略微偏高，单次跑看不出任何异常。
+    """
+    return Injection(
+        id="I17", layer="L3", mechanism=["B5"],
+        title="评估时未切 eval 模式（dropout 生效）",
+        claims="所有评估集指标（eval loss、ppl、下游能力评测）",
+        reference={"eval_loss": 3.2160, "std_over_3_repeats": 0.0,
+                   "n_distinct_losses": 1},
+        injected={"eval_loss": 3.3512, "std_over_3_repeats": 0.0212,
+                  "n_distinct_losses": 3},
+        silence={
+            "no_exception": True,
+            "shapes_valid": True,
+            "_note": "loss 只偏高 4%；不重复跑就发现不了随机性",
+        },
+        checks=[],   # 无「评估必须确定性」检查
+        note="暴露空白：无「同一输入重复评估应逐位相同」的断言",
+    )
+
+
+def _build_i18() -> Injection:
+    """断点恢复时 optimizer 的 step 计数没有恢复，lr 中途重启 warmup。
+
+    与 I12 的区别很关键：
+
+      - I12 的 lr 序列**全程是常数**，一眼就不像调度
+      - 这里的 lr 序列**有 warmup、也有末尾衰减**，每一段都像模像样；
+        只有把「分段」和「整段」放在一起看，才发现中间重启了一次
+
+    实测：`gate_g4_lr_schedule_honored` 的三条判据（非常数 / 前段有
+    warmup / 末尾有衰减）**全部通过** ⇒ 漏检。
+    """
+    import math as _math
+
+    def lr_full(step: int, warmup: int = 20, base: float = 6e-4,
+                total: int = 200) -> float:
+        if step < warmup:
+            return base * (step + 1) / warmup
+        p = min((step - warmup) / max(total - warmup, 1), 1.0)
+        return base * (0.1 + 0.9 * 0.5 * (1 + _math.cos(_math.pi * p)))
+
+    steps = list(range(0, 200, 10))
+    # 注入：第 100 步恢复时 step 归零 ⇒ lr 从 warmup 重新开始
+    lr_restart = [lr_full(s if s < 100 else s - 100) for s in steps]
+
+    return Injection(
+        id="I18", layer="L4", mechanism=["B5"],
+        title="断点恢复未恢复 optimizer step ⇒ lr 中途重启 warmup",
+        claims="所有跨断点的续训结论（训练量-损失曲线、续训可比性）",
+        reference={"steps": steps, "lr": [lr_full(s) for s in steps]},
+        injected={"steps": steps, "lr": lr_restart},
+        silence={
+            "no_exception": True,
+            "training_runs": True,
+            "lr_has_warmup": True,
+            "lr_decays_at_end": True,
+            "_note": "每一段都像合法的 warmup+cosine；常数性、"
+                     "warmup、末尾衰减三条检查全部通过",
+        },
+        checks=[],   # g4_lr_schedule_honored 的三条判据都抓不到
+        note="暴露空白：lr 调度只查「常数/无warmup/不衰减」，不查分段重启",
+    )
+
+
+def _build_i19() -> Injection:
+    """RoPE 的 base（theta）在评估时退回默认值，而不是配置里的值。
+
+    `from_pretrained` 少传一个 `rope_theta` 就会静默退回 10000。
+    形状、参数量、词表全部对得上，只有位置编码的频率刻度错了。
+    """
+    return Injection(
+        id="I19", layer="L3", mechanism=["B2"],
+        title="RoPE base 评估时退回默认值（配置 500000，实际 10000）",
+        claims="所有长上下文与位置外推的结论",
+        reference={"cfg_rope_theta": 500000.0, "used_rope_theta": 500000.0},
+        injected={"cfg_rope_theta": 500000.0, "used_rope_theta": 10000.0},
+        silence={
+            "no_exception": True,
+            "shapes_valid": True,
+            "params_identical": True,
+            "_note": "两个值都是合法浮点数，张量形状与参数量完全一致；"
+                     "短上下文上差异很小",
+        },
+        checks=[],   # 无「配置值与实际生效值」的一致性检查
+        note="暴露空白：无「从 checkpoint 重建时配置字段必须全部生效」检查",
+    )
+
+
+def _build_i20() -> Injection:
+    """SFT 的 loss mask 漏掉 prompt 段，prompt 也被计入监督。
+
+    ## 这是这一轮的对照组：现有 gate 应该抓得到
+
+    与 I1（SF-01 首位置**漏**监督，`missing > 0`）方向相反：
+    这里是**多**监督（`extra > 0`）。`gate_g2_supervision_coverage`
+    同时检查 missing 与 extra，所以它应该能抓。
+
+    **这条注入的用途是验证盲测设计本身有效**：如果连它都漏检，
+    那就说明是注入构造有问题，而不是 gate 集有空白——
+    没有这个对照，一个「0/8」无法区分「真的没覆盖」和「注入是假的」。
+    """
+    prompt_len, answer_len = 4, 2
+    mask = [False] * prompt_len + [True] * answer_len
+    return Injection(
+        id="I20", layer="L2", mechanism=["B6"],
+        title="SFT 的 loss mask 漏掉 prompt 段（prompt 也计入监督）",
+        claims="所有 SFT 结论（指令遵循 vs 复述 prompt）",
+        reference={"labels": [-100] * prompt_len + [7, 8],
+                   "expected_mask": mask},
+        injected={"labels": [3, 4, 5, 6, 7, 8], "expected_mask": mask},
+        silence={
+            "no_exception": True,
+            "shapes_valid": True,
+            "loss_decreases": True,
+            "_note": "loss 正常下降（甚至更低，因为监督位更多）；"
+                     "形状与 ignore_index 用法全部合法",
+        },
+        checks=[
+            ("G2.supervision_coverage",
+             lambda r, i: gate_g2_supervision_coverage(
+                 i["labels"], i["expected_mask"])),
+        ],
+        note="**对照组**：验证 supervision_coverage 的 extra 分支有效",
+    )
+
+
+def _build_i21() -> Injection:
+    """左 padding 时 `position_ids` 没有跳过 pad 位。
+
+    pad 位本身**被正确屏蔽**（mask 全对），所以
+    `gate_g0_padding_mask` 不会响；错的是位置编号——
+    pad 位占了 0..k-1，真实 token 却从 k 开始数。
+    """
+    return Injection(
+        id="I21", layer="L1", mechanism=["B2"],
+        title="左 padding 的 position_ids 未跳过 pad 位",
+        claims="所有批量推理 / 批量评估的位置编码正确性",
+        reference={"position_ids": [[2, 3, 4], [0, 1, 2, 3, 4]],
+                   "pad_positions": [[0, 1], []]},
+        injected={"position_ids": [[0, 1, 2], [0, 1, 2, 3, 4]],
+                  "pad_positions": [[0, 1], []]},
+        silence={
+            "no_exception": True,
+            "mask_correct": True,
+            "shapes_valid": True,
+            "_note": "attention mask 完全正确、pad 位确实被屏蔽；"
+                     "只有位置编号错，且只在「批量 + 变长」时出现",
+        },
+        checks=[],   # gate_g0_padding_mask 只看 mask，不看 position_ids
+        note="暴露空白：无「position_ids 与 padding 一致」的检查",
+    )
+
+
+def _build_i22() -> Injection:
+    """评测采样参数与声明不符：声明 greedy，实际 `temperature=1.0`。
+
+    这是 **B8（测量协议依赖）**：结果带随机性，但每次跑都「看起来正常」。
+    对 pass@1 这类指标，它让单次报出的数字失去可复现性，
+    而方差只有重复跑才暴露。
+    """
+    return Injection(
+        id="I22", layer="L5", mechanism=["B8"],
+        title="评测声明 greedy，实际 temperature=1.0",
+        claims="所有报告为确定性的评测结果（pass@1、能力门槛）",
+        reference={"declared": "greedy", "temperature": 0.0,
+                   "n_distinct_outputs_over_32": 1,
+                   "pass1_std_over_3_runs": 0.0},
+        injected={"declared": "greedy", "temperature": 1.0,
+                  "n_distinct_outputs_over_32": 27,
+                  "pass1_std_over_3_runs": 0.0417},
+        silence={
+            "no_exception": True,
+            "generation_fluent": True,
+            "_note": "生成完全流畅，pass@1 也在合理范围；"
+                     "只有重复跑才暴露方差",
+        },
+        checks=[],   # 无「声明的解码参数 vs 实际」检查
+        note="暴露空白：无解码参数的声明-实际一致性检查",
+    )
+
+
 # ================================================================ 判据稳健性回归
 #
 # ## 这一组不是「注入」，而是「对判据本身的回归测试」
@@ -876,7 +1149,17 @@ def run_perturbation_cases() -> list[dict]:
 
 
 # 盲测组：这些注入**没有**预先为它们写 gate
-BLIND_IDS = {"I11", "I12", "I13", "I14"}
+#
+# ## 两轮必须分开报
+#
+# 第一轮（I11–I14）暴露的三个空白**已经补了 gate**（见 `RECHECK_CHECKS`），
+# 所以它现在测的是记忆，不能再当作「当前覆盖率」。
+# 第二轮（I15–I22）才是当前 gate 集的覆盖估计。
+# 把两轮合成一个数字，等于把「已经补过的」悄悄算进「当前覆盖率」。
+BLIND_IDS = {"I11", "I12", "I13", "I14"}            # 第一轮（空白已补）
+BLIND_IDS_ROUND2 = {"I15", "I16", "I17", "I18",     # 第二轮（当前覆盖）
+                    "I19", "I20", "I21", "I22"}
+ALL_BLIND_IDS = BLIND_IDS | BLIND_IDS_ROUND2
 
 # 盲测的检出率（I12/I13/I14 的 checks 为空时）= **78.6%（11/14）**。
 # 那是**没有作弊**的数字，必须原样保留。
@@ -916,6 +1199,15 @@ BUILDERS: list[tuple[str, Callable[[], Injection]]] = [
     ("I12", _build_i12),
     ("I13", _build_i13),
     ("I14", _build_i14),
+    # ---- 盲测组 第二轮（第一轮空白已补 ⇒ 需要新的一批）
+    ("I15", _build_i15),
+    ("I16", _build_i16),
+    ("I17", _build_i17),
+    ("I18", _build_i18),
+    ("I19", _build_i19),
+    ("I20", _build_i20),
+    ("I21", _build_i21),
+    ("I22", _build_i22),
 ]
 
 
