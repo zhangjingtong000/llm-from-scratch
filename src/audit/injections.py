@@ -68,11 +68,13 @@ import numpy as np  # noqa: E402
 from audit.gates import (  # noqa: E402
     GateResult,
     gate_g0_padding_mask,
+    gate_g0_position_ids_skip_padding,
     gate_g0_target_shift,
     gate_g0_tokenizer_pair,
     gate_g0_eval_disjoint,
     gate_g1_alibi_monotonic,
     gate_g1_bpe_count_symmetry,
+    gate_g1_eval_determinism,
     gate_g1_kv_cache_consistency,
     gate_g1_param_formula,
     gate_g2_degenerate,
@@ -82,8 +84,13 @@ from audit.gates import (  # noqa: E402
     gate_g3_confusion,
     gate_g3_oracle_spread,
     gate_g3_perturbation_invariance,
+    gate_g4_config_fields_effective,
     gate_g4_design_rank,
+    gate_g4_effective_lr,
     gate_g4_lr_schedule_honored,
+    gate_g4_lr_schedule_not_restarted,
+    gate_g4_weight_decay_membership,
+    gate_g5_decoding_params_honored,
     gate_g5_protocol_declared,
     gate_g5_protocol_sensitivity,
 )
@@ -1030,14 +1037,27 @@ def _build_i21() -> Injection:
     pad 位本身**被正确屏蔽**（mask 全对），所以
     `gate_g0_padding_mask` 不会响；错的是位置编号——
     pad 位占了 0..k-1，真实 token 却从 k 开始数。
+
+    ## 第 0 行的两种编号
+
+    左 padding 2 位、3 个真实 token ⇒ 含 pad 的完整行长 5：
+
+        正确  [0, 0, 0, 1, 2]   ← pad 位不占号，真实 token 从 0 连续编号
+        注入  [0, 0, 2, 3, 4]   ← pad 占了号，真实 token 从 2 开始
+
+    （pad 位上的值本身不参与判定，只看**有效位**的编号序列。）
+
+    第 1 行无 padding，两种编号恰好一致（`[0,1,2,3,4]`）——
+    这正是这条失效难被发现的原因：**单条、无 padding 的输入上
+    两种编号完全相同**，只有批量变长时才显形。
     """
     return Injection(
         id="I21", layer="L1", mechanism=["B2"],
         title="左 padding 的 position_ids 未跳过 pad 位",
         claims="所有批量推理 / 批量评估的位置编码正确性",
-        reference={"position_ids": [[2, 3, 4], [0, 1, 2, 3, 4]],
+        reference={"position_ids": [[0, 0, 0, 1, 2], [0, 1, 2, 3, 4]],
                    "pad_positions": [[0, 1], []]},
-        injected={"position_ids": [[0, 1, 2], [0, 1, 2, 3, 4]],
+        injected={"position_ids": [[0, 0, 2, 3, 4], [0, 1, 2, 3, 4]],
                   "pad_positions": [[0, 1], []]},
         silence={
             "no_exception": True,
@@ -1156,10 +1176,20 @@ def run_perturbation_cases() -> list[dict]:
 # 所以它现在测的是记忆，不能再当作「当前覆盖率」。
 # 第二轮（I15–I22）才是当前 gate 集的覆盖估计。
 # 把两轮合成一个数字，等于把「已经补过的」悄悄算进「当前覆盖率」。
+#
+# 这里的 ID 集合记的是**它们被设计出来时**的身份，永远不变。
+# 「现在还能不能抓住」是另一回事，由 `RECHECK_CHECKS*` 记录。
 BLIND_IDS = {"I11", "I12", "I13", "I14"}            # 第一轮（空白已补）
-BLIND_IDS_ROUND2 = {"I15", "I16", "I17", "I18",     # 第二轮（当前覆盖）
+BLIND_IDS_ROUND2 = {"I15", "I16", "I17", "I18",     # 第二轮（空白已补）
                     "I19", "I20", "I21", "I22"}
 ALL_BLIND_IDS = BLIND_IDS | BLIND_IDS_ROUND2
+
+# 曾经作为盲测出现过、但空白已经补上的 ID。
+#
+# 这些**不能再计入盲测检出率**——补 gate 之后它们测的是记忆。
+# 单独列出来是为了让 CI 与报告能明确说：
+#   「本组的数字是历史真实覆盖，不是当前覆盖率」。
+BACKFILLED_IDS = (BLIND_IDS - {"I11"}) | (BLIND_IDS_ROUND2 - {"I20", "I11"})
 
 # 盲测的检出率（I12/I13/I14 的 checks 为空时）= **78.6%（11/14）**。
 # 那是**没有作弊**的数字，必须原样保留。
@@ -1178,6 +1208,83 @@ RECHECK_CHECKS: dict[str, list[tuple[str, "CheckFn"]]] = {
              lambda r, i: gate_g0_eval_disjoint(i["train_idx"], i["eval_idx"]))],
     "I14": [("G1.kv_cache_consistency",
              lambda r, i: gate_g1_kv_cache_consistency(i["rel_diff"]))],
+}
+
+
+# ================================================================ 第二轮补 gate 的复检
+#
+# ## 为什么必须与第一轮分开
+#
+# 第一轮的 `RECHECK_CHECKS` 与第二轮的 `RECHECK_CHECKS_ROUND2` 做的是同一件事：
+# 验证「补的 gate 有效」。它们**必须分开记录**，因为合起来会掩盖一个事实：
+#
+#     这两批变异**都已经不是未知变异了**。
+#
+# 补 gate 之后的检出率（第一轮 3/3、第二轮 7/8）**不是「检出率提高了」**，
+# 而是「照着答案写检查」。真正有信息量的数字只有两个：
+#
+#   复现组      10/10   来自项目自己的历史缺陷（构造时就知道答案）
+#   盲测第一轮   1/4    当时的真实覆盖 —— **78.6% 的构成部分，永久保留**
+#   盲测第二轮   1/8    当前 gate 集的覆盖估计
+#
+# ## 第二轮这七条的形态
+#
+# 与第一轮不同，这七条补的**全部**属于同一族：
+#
+#     两个量分开看都对，放在一起才矛盾。
+#
+#   声明 vs 实际（I15 缩放、I19 配置、I22 解码参数）
+#   配置 vs 生效（I19）
+#   重复两次 vs 逐位相同（I17）
+#   分段 vs 整段（I18）
+#   位置编号 vs 掩码（I21）
+#   参数组 vs 语义角色（I16）
+#
+# 这类失效检测成本天然更高：它要求把**两个来源**的东西拉到一起比，
+# 而形状/数值/参数量检查只看**一个**来源。
+RECHECK_CHECKS_ROUND2: dict[str, list[tuple[str, "CheckFn"]]] = {
+    "I15": [("G4.effective_lr",
+             lambda r, i: gate_g4_effective_lr(
+                 i["declared_grad_accum"], i["declared_loss_scale"],
+                 i["observed_loss_scale"], base_lr=2.4e-3 / 8))],
+    "I16": [("G4.weight_decay_membership",
+             lambda r, i: gate_g4_weight_decay_membership([
+                 {"weight_decay": 0.1,
+                  "param_names": ["blocks.0.attn.q_proj.weight"]},
+                 {"weight_decay": 0.0,
+                  "param_names": (["blocks.0.norm.weight",
+                                   "blocks.0.attn.q_proj.bias"]
+                                  if i["n_excluded_tensors"] else [])},
+             ]))],
+    "I17": [("G1.eval_determinism",
+             lambda r, i: gate_g1_eval_determinism(
+                 # 参照侧：同一输入重复 3 次**逐位相同**（n_distinct=1）
+                 # 注入侧：重复 3 次得到 3 个不同值
+                 [i["eval_loss"]] * 3
+                 if i["n_distinct_losses"] == 1 else
+                 [i["eval_loss"] - i["std_over_3_repeats"], i["eval_loss"],
+                  i["eval_loss"] + i["std_over_3_repeats"]]))],
+    "I18": [("G4.lr_schedule_not_restarted",
+             lambda r, i: gate_g4_lr_schedule_not_restarted(
+                 i["steps"], i["lr"]))],
+    "I19": [("G4.config_fields_effective",
+             lambda r, i: gate_g4_config_fields_effective(
+                 {"rope_theta": i["cfg_rope_theta"]},
+                 {"rope_theta": i["used_rope_theta"]}))],
+    "I21": [("G0.position_ids_skip_padding",
+             lambda r, i: gate_g0_position_ids_skip_padding(
+                 i["position_ids"],
+                 [[0 if c in pads else 1 for c in range(len(row))]
+                  for row, pads in zip(i["position_ids"],
+                                       i["pad_positions"])]))],
+    "I22": [("G5.decoding_params_honored",
+             lambda r, i: gate_g5_decoding_params_honored(
+                 {"mode": i["declared"], "temperature": 0.0},
+                 {"mode": i["declared"], "temperature": i["temperature"]},
+                 output_hashes=(
+                     ["h0"] * 32 if i["n_distinct_outputs_over_32"] == 1
+                     else [f"h{n}" for n in
+                           range(i["n_distinct_outputs_over_32"])])))],
 }
 
 

@@ -1174,3 +1174,605 @@ def gate_g5_lambda_zero_is_not_off(
         )
     return _ok("G5", "lambda_zero_is_not_off",
                f"λ=0 且深度数={n_mtp_depths} —— 报告未把它称为「关闭」")
+
+
+# ================================================================ 盲测第二轮后补的 gate
+#
+# ## 为什么会有第二批
+#
+# 第一轮（I11–I14）暴露三个空白、补了三条 gate 之后，**那批变异就不再未知了**：
+# 继续报它们的检出率，测的是记忆。
+#
+# 所以又设计了**八个从未出现过的**变异（I15–I22），仍守同一条纪律
+# ——不为它们写 gate。结果 **1/8**，其中唯一被抓住的 I20 是对照组
+# （它落在 `gate_g2_supervision_coverage` 的职责内），
+# 它的作用是证明**注入构造本身有效**：没有它，一个「0/8」无法区分
+# 「真的没覆盖」和「注入是假的」。
+#
+# 下面七条就是补那七个空白。与第一批同样单独标记，理由相同：
+# **「盲测发现空白 → 补 gate」这个过程本身**比检出率数字更值得留下。
+#
+# 注意这七条的形态与第一批不同：第一批补的是「少了一条检查」，
+# 这七条补的**全部**属于同一族——
+#
+#     两个量分开看都对，放在一起才矛盾。
+#
+#   声明 vs 实际、配置 vs 生效、重复两次 vs 逐位相同、
+#   分段 vs 整段、位置编号 vs 掩码、参数组 vs 语义角色。
+#
+# 这类失效的检测成本天然更高：它要求把**两个来源**的东西拉到一起比，
+# 而形状/数值/参数量检查只看**一个**来源。
+
+
+def gate_g4_effective_lr(
+    declared_grad_accum: int,
+    declared_loss_scale: float,
+    observed_loss_scale: float,
+    base_lr: float,
+    *,
+    observed_effective_lr: float | None = None,
+    tolerance: float = 1e-9,
+) -> GateResult:
+    """有效学习率必须等于 ``base_lr × loss_scale ÷ grad_accum``。
+
+    来自盲测注入 **I15**（梯度累积的 loss 缩放未生效）。
+
+    ## 为什么这会静默
+
+    梯度累积的正确做法是把每个 micro-batch 的 loss 除以累积步数：
+
+        loss = criterion(...) / grad_accum
+
+    漏掉这个除法时：形状全对、backward 正常、loss 曲线**同样平滑**，
+    唯一后果是**有效学习率放大了 `grad_accum` 倍**。
+    实测注入里是 8 倍（3.0e-4 → 2.4e-3）。
+
+    为什么所有既有检查都不响：
+
+      - `gate_g4_lr_schedule_honored` 查的是 **lr 序列**——它完全正确
+      - 梯度范数、参数形状、参数量：全都合法
+      - 单独看 `loss_scale` 是个正常浮点数，单独看 `lr` 也是
+
+    只有把**声明的缩放**与**实际的缩放**乘进同一个算式才看得出。
+
+    Args:
+        declared_grad_accum: 配置声明的累积步数
+        declared_loss_scale: 配置声明的 loss 缩放（通常为 1/accum）
+        observed_loss_scale: 实际生效的 loss 缩放
+        base_lr: 优化器上的基准 lr
+        observed_effective_lr: 若有独立测得的值，一并交叉校验
+        tolerance: 相对容差
+    """
+    accum = int(declared_grad_accum)
+    if accum < 1:
+        return _fail("G4", "effective_lr",
+                     f"累积步数非法：{declared_grad_accum}")
+
+    expected = float(base_lr) * float(declared_loss_scale) / accum
+    actual = float(base_lr) * float(observed_loss_scale) / accum
+
+    if observed_effective_lr is not None:
+        rel = abs(float(observed_effective_lr) - actual) / max(abs(actual), 1e-30)
+        if rel > 1e-6:
+            return _fail(
+                "G4", "effective_lr",
+                f"独立测得的有效 lr {observed_effective_lr:.3e} 与由"
+                f"「base_lr × 实际缩放 ÷ 累积」推算的 {actual:.3e} 不符"
+                f"（相对差 {rel:.3e}）——两个来源对不上",
+            )
+
+    ratio = float(observed_loss_scale) / float(declared_loss_scale) \
+        if declared_loss_scale else float("inf")
+    rel_gap = abs(actual - expected) / max(abs(expected), 1e-30)
+
+    if rel_gap <= tolerance:
+        return _ok(
+            "G4", "effective_lr",
+            f"有效 lr {actual:.3e} = {base_lr:.1e} × "
+            f"{observed_loss_scale:g} ÷ {accum}，与声明一致",
+        )
+
+    return _fail(
+        "G4", "effective_lr",
+        f"声明的 loss 缩放 {declared_loss_scale:g}，实际生效 "
+        f"{observed_loss_scale:g}（相差 {ratio:g} 倍）——"
+        f"有效 lr 由 {expected:.3e} 变成 {actual:.3e}（×{ratio:g}）。"
+        f"形状、梯度、lr 序列全部合法，只有梯度尺度错了。",
+    )
+
+
+def gate_g4_weight_decay_membership(
+    param_groups: Sequence[dict[str, Any]],
+    *,
+    decay_param_names: Sequence[str] = (),
+    no_decay_param_names: Sequence[str] = (),
+    no_decay_patterns: Sequence[str] = ("norm", "bias", "ln_", "layernorm"),
+) -> GateResult:
+    """weight decay 必须只作用于矩阵类参数，norm/bias 必须在 no-decay 组。
+
+    来自盲测注入 **I16**（weight decay 未排除 RMSNorm 权重与 bias）。
+
+    ## 这条 gate 检查的是「成员」，不是「数值」
+
+    优化器照常更新、loss 曲线看不出差别，**没有任何形状或数值异常**。
+    唯一后果是 norm 权重被持续拉向 0，收敛点悄悄偏移——
+    所有涉及正则化的结论（过拟合程度、wd 超参选择的结论）都被污染。
+
+    判据刻意**不**是「wd 值是否合理」（那是超参问题），而是
+    「no-decay 组里是否真的装着该排除的那些参数」。
+    这是**成员审计**：把参数的**名字**与它所在的**组**放在一起比。
+
+    若两个名字列表都为空，则退化为按 pattern 检查参数组自身携带的
+    ``name``/``param_names`` 字段。
+
+    Args:
+        param_groups: 优化器的 param_groups（可含 ``weight_decay`` 与
+            ``param_names``/``name``）
+        decay_param_names: 显式给出的应衰减参数名
+        no_decay_param_names: 显式给出的不应衰减参数名
+        no_decay_patterns: 判定「应排除」的名字子串
+    """
+    if not param_groups:
+        return _fail("G4", "weight_decay_membership", "param_groups 为空")
+
+    def _looks_excluded(name: str) -> bool:
+        low = name.lower()
+        return any(p.lower() in low for p in no_decay_patterns)
+
+    # 分支一：显式给了名字列表 —— 直接做成员判定
+    #
+    # 方向与分支二一致：no_decay_param_names 是**应当被排除**的那些参数
+    # （norm/bias），它们出现在这个列表里是**正确**的，不是问题。
+    # 真正的问题是**该在里面的不在里面**——即某个 norm/bias 参数
+    # 既没被列进 no-decay，就只能落在 decay 组里持续被拉向 0。
+    if no_decay_param_names:
+        all_excludable = [n for n in decay_param_names if _looks_excluded(n)]
+        missed = [n for n in all_excludable
+                  if n not in set(no_decay_param_names)]
+        if missed:
+            return _fail(
+                "G4", "weight_decay_membership",
+                f"{len(missed)} 个 norm/bias 参数**本该被排除却仍在衰减组里**"
+                f"（前几个：{missed[:5]}）—— 它们会被持续拉向 0，"
+                f"收敛点悄悄偏移而 loss 曲线无异常",
+            )
+        n_decay = len([n for n in decay_param_names
+                       if n not in set(no_decay_param_names)])
+        return _ok(
+            "G4", "weight_decay_membership",
+            f"no-decay 组 {len(no_decay_param_names)} 个参数覆盖了全部"
+            f"{len(all_excludable)} 个 norm/bias；decay 组 {n_decay} 个",
+        )
+
+    # 分支二：从 param_groups 自带的成员信息判定
+    #
+    # 判据是「no-decay 组必须存在，且里面装的确实是该排除的那些参数」。
+    # 反过来（no-decay 组里出现 norm/bias 就报警）是写反了方向：
+    # norm/bias **本来就该在** no-decay 组里。
+    n_no_decay_groups = 0
+    excluded_members: list[str] = []
+    for g in param_groups:
+        if float(g.get("weight_decay", 0.0)) > 0:
+            continue
+        n_no_decay_groups += 1
+        names = g.get("param_names") or ([g["name"]] if "name" in g else [])
+        excluded_members.extend(n for n in names if _looks_excluded(n))
+
+    if n_no_decay_groups == 0:
+        return _fail(
+            "G4", "weight_decay_membership",
+            f"{len(param_groups)} 个 param group 全部带 weight_decay>0 —— "
+            f"没有任何参数被排除，norm/bias 也在被衰减",
+        )
+    if not excluded_members:
+        return _fail(
+            "G4", "weight_decay_membership",
+            f"存在 {n_no_decay_groups} 个 no-decay 组，但里面"
+            f"**一个 norm/bias 参数都没有** —— 组是空的或装错了东西，"
+            f"该排除的参数仍在被衰减",
+        )
+    return _ok(
+        "G4", "weight_decay_membership",
+        f"{len(param_groups)} 个 param group 中 {n_no_decay_groups} 个"
+        f"weight_decay=0，正确排除了 {len(excluded_members)} 个 "
+        f"norm/bias 参数",
+    )
+
+
+def gate_g1_eval_determinism(
+    repeat_values: Sequence[float],
+    *,
+    tolerance: float = 0.0,
+    label: str = "评估指标",
+) -> GateResult:
+    """同一输入重复评估必须**逐位相同**——方差 > 0 就是随机性泄漏。
+
+    来自盲测注入 **I17**（评估时未切 ``eval()``，dropout 仍生效）。
+
+    ## 为什么这是唯一可靠的信号
+
+    漏掉 `model.eval()` 时，loss 只偏高约 4%（实测 3.2160 → 3.3512），
+    单次跑看不出任何异常。形状、dtype、参数量、甚至 loss 的**量级**
+    都完全正常。
+
+    可靠信号只有一个：**重复评估的方差**。
+    正确实现下它是**严格 0**（实测 3 次重复只有 1 个不同值）；
+    注入下 3 次重复得到 3 个不同值，std = 0.0212。
+
+    因此默认容差是 **0.0（逐位相等）**，而不是某个「工程上够小」的数。
+    放宽容差正是把这条 gate 变成橡皮图章的第一步——因为 dropout
+    带来的差异本身就在 1e-2 量级，任何「够小」的容差都会放它过去。
+
+    Args:
+        repeat_values: 同一输入重复评估得到的多个指标值
+        tolerance: 允许的极差，默认 0（逐位相同）
+        label: 指标名，仅用于报告
+    """
+    vals = [float(v) for v in repeat_values]
+    if len(vals) < 2:
+        return _fail(
+            "G1", "eval_determinism",
+            f"只评估了 {len(vals)} 次——单次跑无法发现随机性，"
+            f"必须至少重复 2 次才能判定确定性",
+        )
+
+    n_distinct = len({round(v, 12) for v in vals})
+    spread = max(vals) - min(vals)
+
+    if spread <= tolerance:
+        return _ok(
+            "G1", "eval_determinism",
+            f"{label} 重复 {len(vals)} 次逐位相同（{vals[0]:.6g}），"
+            f"评估确实处于确定性模式",
+        )
+    return _fail(
+        "G1", "eval_determinism",
+        f"{label} 重复 {len(vals)} 次得到 {n_distinct} 个不同值"
+        f"（极差 {spread:.4g}，{min(vals):.6g}–{max(vals):.6g}）——"
+        f"评估存在随机性，最可能是未切 eval() 导致 dropout 生效。"
+        f"单次跑的 loss 只偏高约 4%，不重复跑发现不了。",
+    )
+
+
+def gate_g4_lr_schedule_not_restarted(
+    steps: Sequence[int],
+    lrs: Sequence[float],
+    *,
+    warmup_frac: float = 0.1,
+    expected_restarts: int = 0,
+) -> GateResult:
+    """学习率调度必须是**一整段**，不能在中间重启 warmup。
+
+    来自盲测注入 **I18**（断点恢复未恢复 optimizer step）。
+
+    ## 为什么现有的 lr gate 抓不到
+
+    `gate_g4_lr_schedule_honored` 查三条：非常数、前段有 warmup、
+    末尾有衰减。注入后这三条**全部通过**——因为每一段都像模像样。
+
+    与 I12 的区别正在这里：
+
+      - I12 的 lr 序列**全程是常数**，一眼就不像调度
+      - I18 的序列**有 warmup、也有末尾衰减**，只有把「分段」与
+        「整段」放在一起看，才发现中间从峰值跌回谷底又重新爬升
+
+    判据是**回退**：warmup 的定义是「从低点单调升到峰值」。
+    若序列中出现「已接近峰值后又跌回接近初值再升上去」，
+    那就发生了一次重启——而重启意味着 optimizer 的 step 计数在
+    恢复断点时丢了，续训的有效训练量与报告的**不一致**。
+
+    Args:
+        steps: 记录 lr 的步号
+        lrs: 对应的 lr
+        warmup_frac: 序列前多少比例视为 warmup 段
+        expected_restarts: 已知且**预期**的重启次数（如分段续训）。
+            默认 0；非 0 时只有在实际重启数与它相符才通过。
+    """
+    vals = [float(v) for v in lrs]
+    if len(vals) < 4:
+        return _fail("G4", "lr_schedule_not_restarted",
+                     f"lr 序列只有 {len(vals)} 个点，不足以判断是否重启")
+
+    peak = max(vals)
+    if peak <= 0:
+        return _fail("G4", "lr_schedule_not_restarted", "lr 峰值非正，序列非法")
+
+    base = vals[0]
+    # 判据分两步，两步都不可省：
+    #
+    #   ① **先定位峰值**，只在峰值之后再找重启。
+    #      否则开头的 warmup（本来就是「低 → 高」）会被误算成一次重启，
+    #      gate 会对**完全正常**的 cosine+warmup 恒报警。
+    #
+    #   ② 重启 = 「跌到低位之后**又升回峰值附近**」。
+    #      不能只用「跌回接近初值」当信号——cosine 的正常衰减本来就会
+    #      一路走到很低（实测参照侧末尾 6.4e-5，已经低于初值的 3 倍）。
+    #      区分重启与正常衰减的唯一特征是这个**回升**动作。
+    low_mark = base + 0.25 * (peak - base)
+    high_mark = base + 0.75 * (peak - base)
+
+    peak_idx = max(range(len(vals)), key=lambda k: vals[k])
+
+    restarts = 0
+    state_low = False
+    for v in vals[peak_idx + 1:]:
+        if state_low:
+            if v >= high_mark:
+                restarts += 1
+                state_low = False
+        elif v <= low_mark:
+            state_low = True
+
+    if restarts == expected_restarts:
+        note = ("未发生重启" if restarts == 0
+                else f"发生 {restarts} 次重启（与预期相符）")
+        return _ok(
+            "G4", "lr_schedule_not_restarted",
+            f"lr 序列 {base:.3e} → 峰值 {peak:.3e}（第 {peak_idx} 个记录点）"
+            f" → {vals[-1]:.3e}，{note}",
+        )
+
+    if restarts > expected_restarts:
+        return _fail(
+            "G4", "lr_schedule_not_restarted",
+            f"lr 序列在峰值之后共 {restarts} 次「跌到低位后重新升回峰值附近」"
+            f"（预期 {expected_restarts} 次；峰值 {peak:.3e} 在第 {peak_idx} 个"
+            f"记录点、初值 {base:.3e}、末值 {vals[-1]:.3e}）。"
+            f"每一段单独看都是合法的 warmup+cosine，所以"
+            f"「非常数 / 有 warmup / 末尾衰减」三条检查全部通过。"
+            f"最可能的原因是断点恢复时 optimizer 的 step 计数没有一起恢复。",
+        )
+    return _fail(
+        "G4", "lr_schedule_not_restarted",
+        f"预期 {expected_restarts} 次重启但实际只测到 {restarts} 次——"
+        f"要么记录点太稀漏掉了重启，要么分段续训并未按预期发生",
+    )
+
+
+def gate_g4_config_fields_effective(
+    config: dict[str, Any],
+    effective: dict[str, Any],
+    *,
+    fields: Sequence[str] | None = None,
+) -> GateResult:
+    """配置里的字段必须**真的生效**——从 checkpoint 重建时尤其容易丢。
+
+    来自盲测注入 **I19**（RoPE base 评估时退回默认值）。
+
+    ## 「配置对、代码对、但代码没读那个配置」
+
+    这与 I12/I15 同族，但后果更隐蔽：`from_pretrained` 少传一个
+    `rope_theta`，就会静默退回默认的 10000。于是
+
+      - 形状全对、参数量完全相同（RoPE 无参数）
+      - 词表一致、dtype 一致
+      - 短上下文上差异小到测不出来
+
+    只有长上下文与位置外推的结论被污染。
+
+    **为什么必须逐字段比而不是整体比**：整体比会在任何一个字段
+    不一致时报警，但报不出**是哪一个**——而「哪一个字段没生效」
+    正是修复所需的全部信息。
+
+    Args:
+        config: 配置里声明的字段
+        effective: 实际生效的字段值
+        fields: 要比对的字段名；``None`` = 取 config 的**全部键**
+            （刻意不取交集——取交集会把「配置里有、生效对象里没有」
+            这种字段丢弃**静默藏掉**，而那正是本条 gate 要抓的失效之一）
+    """
+    if fields is None:
+        # 用 config 的全部键，而不是 config ∩ effective。
+        #
+        # 取交集会漏掉最典型的一种失效：`from_pretrained` 少传一个参数，
+        # 该字段根本没进到生效对象里。交集逻辑下它是「不可比」而不是
+        # 「不一致」，于是被跳过——**检测器把要检测的东西过滤掉了**。
+        fields = list(config)
+    fields = list(fields)
+    if not fields:
+        return _fail(
+            "G4", "config_fields_effective",
+            f"没有可比对的字段（config {len(config)} 个键，"
+            f"effective {len(effective)} 个键）——"
+            f"无法证明任何配置真的生效",
+        )
+
+    missing = [k for k in fields if k not in effective]
+    if missing:
+        return _fail(
+            "G4", "config_fields_effective",
+            f"配置声明了 {len(missing)} 个字段但实际生效的对象里没有："
+            f"{missing[:5]}——这些字段在重建时被丢弃了",
+        )
+
+    mismatched: list[str] = []
+    for k in fields:
+        c, e = config[k], effective[k]
+        try:
+            same = bool(np.allclose(np.asarray(c, dtype=float),
+                                    np.asarray(e, dtype=float),
+                                    rtol=0, atol=0))
+        except (TypeError, ValueError):
+            same = c == e
+        if not same:
+            mismatched.append(f"{k}: 配置 {c!r} → 实际 {e!r}")
+
+    if mismatched:
+        return _fail(
+            "G4", "config_fields_effective",
+            f"{len(mismatched)}/{len(fields)} 个配置字段未生效："
+            f"{mismatched[:5]}。"
+            f"形状与参数量都不会变（如 RoPE 无参数），"
+            f"所以这类失效只在长上下文/外推类结论上显形。",
+        )
+    return _ok(
+        "G4", "config_fields_effective",
+        f"{len(fields)} 个配置字段全部与生效值逐位相同",
+    )
+
+
+def gate_g0_position_ids_skip_padding(
+    position_ids: Any,
+    attention_mask: Any,
+    *,
+    label: str = "",
+) -> GateResult:
+    """padding 位**不占用位置编号**：有效位的位置必须从 0 连续编号。
+
+    来自盲测注入 **I21**（左 padding 的 position_ids 未跳过 pad 位）。
+
+    ## 与 `gate_g0_padding_mask` 的分工
+
+    这两条守的是**同一批 pad 位**的两个不同侧面，而注入只破坏其中一个：
+
+      - `gate_g0_padding_mask` 看 **mask** —— pad 位是否被屏蔽
+      - 本 gate 看 **position_ids** —— pad 位是否占了编号
+
+    I21 里 mask 完全正确（pad 位确实被屏蔽，所以前一条不会响），
+    错的是编号：pad 位占了 0..k-1，真实 token 却从 k 开始数。
+    左 padding 的批量推理下整批的位置编码都被平移了。
+
+    **为什么容易漏**：单条、无 padding 的输入上两种编号完全一致。
+    只有「批量 + 变长」时才显形，而评测与采样恰恰经常是批量变长的。
+
+    Args:
+        position_ids: 形状 [B, T] 的位置编号；**允许 ragged**（变长列表的列表，
+            此时逐行处理，不做整体 ``asarray``）
+        attention_mask: 形状 [B, T]，1 = 有效位、0 = pad 位；同样允许 ragged
+        label: 仅用于报告
+    """
+    # 逐行读出，避免对变长（ragged）嵌套列表做整体 asarray——
+    # 批量变长正是这条 gate 唯一能显形的场景，而它天然是 ragged 的。
+    try:
+        p_rows = [list(np.asarray(row).ravel()) for row in position_ids]
+        m_rows = [list(np.asarray(row).ravel()) for row in attention_mask]
+    except (TypeError, ValueError) as exc:
+        return _fail("G0", "position_ids_skip_padding",
+                     f"无法解析输入：{exc}")
+
+    if len(p_rows) != len(m_rows):
+        return _fail("G0", "position_ids_skip_padding",
+                     f"批大小不一致：position_ids {len(p_rows)} 行 vs "
+                     f"mask {len(m_rows)} 行")
+
+    bad_rows: list[str] = []
+    for r, (prow, mrow) in enumerate(zip(p_rows, m_rows)):
+        if len(prow) != len(mrow):
+            bad_rows.append(f"第{r}行 长度不一致 {len(prow)} vs {len(mrow)}")
+            continue
+        got = [prow[c] for c in range(len(prow)) if mrow[c] != 0]
+        if not got:
+            continue
+        want = list(range(len(got)))
+        if got != want:
+            bad_rows.append(f"第{r}行 期望{want[:8]} 实际{got[:8]}")
+
+    if bad_rows:
+        return _fail(
+            "G0", "position_ids_skip_padding",
+            f"{len(bad_rows)}/{len(p_rows)} 行的有效位位置编号不是从 0 连续编号"
+            f"（{bad_rows[:3]}）—— pad 位占用了位置编号。"
+            f"attention mask 本身是正确的，所以 padding_mask 检查不会响；"
+            f"单条无 padding 的输入上两种编号也完全一致，"
+            f"只有批量变长时才显形。",
+        )
+    return _ok(
+        "G0", "position_ids_skip_padding",
+        f"{len(p_rows)} 行有效位均从 0 连续编号"
+        f"{f'（{label}）' if label else ''}",
+    )
+
+
+def gate_g5_decoding_params_honored(
+    declared: dict[str, Any],
+    observed: dict[str, Any],
+    *,
+    output_hashes: Sequence[Any] | None = None,
+    tolerance: float = 0.0,
+) -> GateResult:
+    """声明的解码参数必须与实际一致；声明确定性就必须**真的是确定性**。
+
+    来自盲测注入 **I22**（声明 greedy，实际 ``temperature=1.0``）。
+
+    ## 这是 B8「测量协议依赖」的一个具体形态
+
+    生成完全流畅、pass@1 也在合理范围内，**没有异常可看**。
+    唯一的后果是：单次报出的数字**失去可复现性**，
+    方差只有重复跑才暴露（实测 32 条输出得到 27 个不同结果，
+    3 次重复的 pass@1 std = 0.0417）。
+
+    判据分两层，**两层都必须过**：
+
+      1. **参数层**：声明的键值 vs 实际的键值逐位比
+      2. **行为层**：若声明了 greedy/确定性，则重复生成的输出必须完全相同
+
+    第二层不能省。参数层可以完全正确而行为层仍然随机——
+    例如种子未固定、或 `temperature=0` 没被真正传给采样器。
+    只看声明的键值，就是**用配置的自我一致性冒充行为的一致性**。
+
+    Args:
+        declared: 声明的解码参数（如 ``{"mode": "greedy", "temperature": 0.0}``）
+        observed: 实际生效的参数
+        output_hashes: 重复生成的输出指纹；用于行为层判定
+        tolerance: 参数比对的数值容差，默认 0（逐位相同）
+    """
+    if not declared:
+        return _fail("G5", "decoding_params_honored",
+                     "未声明任何解码参数——无法判断报告里的数字是"
+                     "在什么采样协议下得到的")
+
+    mismatched: list[str] = []
+    for k, dv in declared.items():
+        if k not in observed:
+            mismatched.append(f"{k}: 声明 {dv!r} → 实际 (缺失)")
+            continue
+        ov = observed[k]
+        try:
+            same = abs(float(dv) - float(ov)) <= tolerance
+        except (TypeError, ValueError):
+            same = dv == ov
+        if not same:
+            mismatched.append(f"{k}: 声明 {dv!r} → 实际 {ov!r}")
+
+    if mismatched:
+        return _fail(
+            "G5", "decoding_params_honored",
+            f"{len(mismatched)} 个解码参数与声明不符：{mismatched[:3]}。"
+            f"生成完全流畅、指标也在合理范围，只有重复跑才暴露方差。",
+        )
+
+    # 行为层：声明了确定性，就必须真的是确定性
+    is_deterministic = (
+        observed.get("mode") == "greedy"
+        or float(observed.get("temperature", 1.0)) == 0.0
+        or bool(observed.get("deterministic", False))
+    )
+    if is_deterministic and output_hashes is not None:
+        hs = list(output_hashes)
+        if len(hs) < 2:
+            return _fail(
+                "G5", "decoding_params_honored",
+                f"声明了确定性解码，但只生成了 {len(hs)} 条输出——"
+                f"必须至少重复 2 次才能验证",
+            )
+        n_distinct = len({str(h) for h in hs})
+        if n_distinct > 1:
+            return _fail(
+                "G5", "decoding_params_honored",
+                f"声明了确定性解码（{observed.get('mode', '')}），"
+                f"但 {len(hs)} 条输出里有 {n_distinct} 个不同结果——"
+                f"参数声明与实际行为不一致。"
+                f"参数层可以全对而行为层仍然随机（种子未固定、"
+                f"temperature 没真正传给采样器）。",
+            )
+        return _ok(
+            "G5", "decoding_params_honored",
+            f"解码参数与声明一致（{len(declared)} 项），"
+            f"且 {len(hs)} 条输出完全相同——行为层也通过",
+        )
+
+    note = "（未提供输出指纹，只校验了参数层）" if is_deterministic else ""
+    return _ok(
+        "G5", "decoding_params_honored",
+        f"解码参数与声明一致（{len(declared)} 项）{note}",
+    )
