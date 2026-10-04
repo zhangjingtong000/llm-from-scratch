@@ -645,12 +645,12 @@ def gate_g3_perturbation_invariance(
 
 
 def gate_g3_aggregate_consistency(
-    overall: float,
-    components: dict[str, float],
+    overall_trend: float,
+    component_trends: dict[str, float],
     label: str = "聚合指标",
     tolerance: float = 0.05,
 ) -> GateResult:
-    """聚合量不能掩盖分项的分歧。
+    """聚合量的**趋势**不能掩盖分项的趋势分歧。
 
     ## 从什么事故提炼
 
@@ -674,10 +674,41 @@ def gate_g3_aggregate_consistency(
 
     ## 这条 gate 检查什么
 
-    给定聚合量与各分项，检查**分项之间是否一致**：
+    传入的是**趋势量**（各序列的净变化，如首尾之差），不是水平值：
 
-      - 若所有分项与 `overall` 同向（都高于或都低于总体）→ 通过
-      - 若有分项与总体**反向** → **失败**（聚合掩盖了分歧）
+      - 聚合趋势与每个分项趋势**同向** → 通过
+      - 存在分项与聚合**反向**（且超出 `tolerance`）→ **失败**
+        （聚合的趋势掩盖了分项的分歧，聚合量不能作为结论）
+      - 聚合趋势本身落在容差内 → 空过。聚合没有方向，
+        谈不上「被它掩盖」；此时不做方向比较
+
+    ## 第一版实现是错的（2026-10-01 修）
+
+    第一版比较的是**水平值**：
+
+    ```python
+    lower  = [k for k, v in components.items() if v <  overall]
+    higher = [k for k, v in components.items() if v >  overall]
+    if lower and higher:      # → 失败
+        ...
+    ```
+
+    而 `overall` 是分项的（加权）平均，**必然落在 min 与 max 之间**。
+    于是只要分项之间存在任何差异，`lower` 与 `higher` 就同时非空
+    ⇒ **这条 gate 从写下来那天起就永远失败，且不可能通过。**
+
+    实测（`tests/test_aggregate_consistency.py` 固化）：
+
+    | 分项 | 总体 | 判定 |
+    | --- | ---: | --- |
+    | `{a: 1.999, b: 2.001}` | 2.0 | 失败（差异只有 0.002） |
+    | `{a: 2.0, b: 2.0}` | 2.0 | 通过（**唯一**能通过的情形） |
+
+    这比「静默通过」更坏：**它永远报警，于是报警被忽略。**
+    本次能力曲线运行时它就打印了「✗ 聚合掩盖了分歧」，
+    而真实情况是四类趋势方向**完全一致**（全部下降）。
+
+    修复方式：让参数与意图对齐——检查**趋势**，而不是水平。
 
     ## 与规则一（扰动稳健性）的区别
 
@@ -688,7 +719,7 @@ def gate_g3_aggregate_consistency(
 
     两者同族（都是「指标层面的可信度」），但角度不同。
     """
-    if not components:
+    if not component_trends:
         return _fail("G3", "aggregate_consistency",
                      f"{label}：没有分项，无法检查")
 
@@ -698,23 +729,43 @@ def gate_g3_aggregate_consistency(
     # 而实际含义是「数值小于/大于总体」——**文字与变量名方向相反**。
     #
     # 改用 `lower` / `higher`，直接对应数值大小，避免歧义。
-    lower = [k for k, v in components.items() if v < overall]
-    higher = [k for k, v in components.items() if v > overall]
+    # 现在改为按趋势符号比较，命名同步改成 `oppose` / `flat`。
+    def _sign(x: float) -> int:
+        if abs(x) <= tolerance:
+            return 0
+        return 1 if x > 0 else -1
 
-    if not lower or not higher:
-        side = "低于" if not higher else "高于"
-        return _ok("G3", "aggregate_consistency",
-                   f"{label}：{len(components)} 个分项的数值全部{side}"
-                   f"总体 {overall:.4f}，方向一致")
+    s_overall = _sign(overall_trend)
+    arrow = "下降" if overall_trend < 0 else "上升"
 
-    spread = max(components.values()) - min(components.values())
+    if s_overall == 0:
+        return _ok(
+            "G3", "aggregate_consistency",
+            f"{label}：聚合趋势 {overall_trend:+.4f} 落在容差 "
+            f"{tolerance} 内（视为持平）——聚合本身没有方向，"
+            f"谈不上被它掩盖；不做方向比较",
+        )
+
+    flat = [k for k, v in component_trends.items() if _sign(v) == 0]
+    oppose = [k for k, v in component_trends.items() if _sign(v) == -s_overall]
+
+    if not oppose:
+        tail = f"；{flat} 在容差内视为持平" if flat else ""
+        return _ok(
+            "G3", "aggregate_consistency",
+            f"{label}：{len(component_trends)} 个分项的趋势与聚合量"
+            f"（{arrow} {overall_trend:+.4f}）同向{tail}，方向一致",
+        )
+
+    # 最反向的那一个：聚合上升时取最小的分项趋势，反之取最大的。
+    edge = (min(component_trends[k] for k in oppose) if s_overall > 0
+            else max(component_trends[k] for k in oppose))
     return _fail(
         "G3", "aggregate_consistency",
-        f"{label}：分项方向不一致——"
-        f"{lower} 的数值低于总体 {overall:.4f}，"
-        f"{higher} 的数值高于总体（极差 {spread:.4f}）。"
-        f"**聚合量掩盖了分歧，不能作为结论。**"
-        f"（今晚的实证：混合值单调而四类各自非单调；"
+        f"{label}：聚合量{arrow} {overall_trend:+.4f}（{s_overall:+d}），"
+        f"但 {oppose} 反向（最反向 {edge:+.4f}）——"
+        f"**聚合的趋势掩盖了分项的趋势分歧，不能作为结论。**"
+        f"（实证：混合值单调而四类各自非单调；"
         f"且扩样本后混合值方向翻转）",
     )
 
