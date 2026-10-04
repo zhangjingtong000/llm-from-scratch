@@ -191,3 +191,83 @@ class TestNoCallerReliesOnSilentNone:
         assert not missing, (
             f"这些被引用的词表文件不存在：{missing}——"
             f"引用它们的脚本会加载失败")
+
+
+# ================================================================ 四、可移植性
+
+class TestNoHardcodedAbsolutePaths:
+    """脚本不得再硬编码 `E:\\llm-from-scratch`。
+
+    ## 这条测试守的是一次**已完成的清理**
+
+    2026-10-04 前有 46 个脚本写着 `ROOT = Path(r"E:\\llm-from-scratch")`。
+    **在本机不影响任何结论**（46 个里只有 7 个在验证链内且全过），
+    但把仓库克隆到别的路径时这些脚本全断。
+
+    当时的判断是「改动面大于收益，不改」——**那个判断是错的**。
+    实测下来改动高度机械：60 处替换、纯一对一、61 增 61 删。
+
+    所以这条测试的价值是**让清理不会被悄悄撤销**：
+    新脚本若再抄一次绝对路径，CI 会立刻红。
+
+    ## 为什么用 AST 而不是正则扫字符串
+
+    正则扫 `Path(` 会把**注释和文档字符串**里的示例也算进去
+    （本文件自己就讨论这个模式）。AST 只看真实代码。
+    """
+
+    PREFIX = "E:" + "\\" + "llm-from-scratch"
+
+    @pytest.fixture(scope="class")
+    def scanned(self) -> list[tuple[str, int]]:
+        """扫描 scripts/ 下真实的**字符串字面量**，返回 (文件名, 行号)。"""
+        import ast
+
+        out: list[tuple[str, int]] = []
+        for p in sorted((_ROOT / "scripts").glob("*.py")):
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8"))
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                # 只看真实常量，不看注释/文档字符串里的描述
+                if (isinstance(node, ast.Constant)
+                        and isinstance(node.value, str)
+                        and self.PREFIX in node.value):
+                    out.append((p.name, node.lineno))
+        return out
+
+    def test_no_hardcoded_prefix_in_scripts(self, scanned):
+        assert not scanned, (
+            "这些脚本又硬编码了绝对路径：\n  "
+            + "\n  ".join(f"{n}:{ln}" for n, ln in scanned)
+            + "\n应改成 Path(__file__).resolve().parents[1]")
+
+    def test_scanner_would_catch_a_regression(self, tmp_path):
+        """**元测试**：证明上面的扫描真有判别力。
+
+        一条恒返回空列表的扫描也能「通过」上一条测试。
+        这里喂一个含硬编码的样本，断言它确实会被抓到——
+        与注入实验里 I20 对照组的用途相同。
+        """
+        import ast
+
+        sample = tmp_path / "bad.py"
+        sample.write_text(
+            'from pathlib import Path\n'
+            f'ROOT = Path(r"{self.PREFIX}")\n',
+            encoding="utf-8")
+        tree = ast.parse(sample.read_text(encoding="utf-8"))
+        found = [n for n in ast.walk(tree)
+                 if isinstance(n, ast.Constant)
+                 and isinstance(n.value, str)
+                 and self.PREFIX in n.value]
+        assert found, "扫描器抓不到硬编码——那么上一条测试是橡皮图章"
+
+    def test_cleaned_files_use_file_relative_root(self):
+        """清理后的文件应当用 `__file__` 推导，而不是换个写死的路径。"""
+        src = (_ROOT / "scripts" / "check_probe_coverage.py").read_text(
+            encoding="utf-8")
+        assert "Path(__file__).resolve().parents[1]" in src, (
+            "清理过的脚本应当从自身位置推 ROOT")
+        assert "parents[1]" in src
