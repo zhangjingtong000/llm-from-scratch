@@ -60,3 +60,20 @@ desktop.ini
 exports/
 experiments/_ci_*.json
 experiments/_*_smoke*.json
+
+# ============================================================ CI 计时类副产物
+#
+# `server_verification.json` 是 `scripts/verify_server.py` 每次 CI 都重写的
+# 推理服务验证结果，里面有 boot_sec、req/s、P50/P99 这类**计时数字**。
+#
+# 它们每次跑都不同（实测 boot_sec 3.107 → 3.059、14.3 → 14.5 req/s），
+# 于是**每跑一次 CI 就污染一次 diff**。这与 `_ci_*.json` 是同一类问题：
+# 「产物会被自动重写，却仍被跟踪」。
+#
+# 它与 `_ci_*.json` 的差别是**不是**前缀形式，所以当初漏掉了；
+# 而且它是在某次 CI 里被顺手 `git add` 进去的（commit aa2b408）。
+#
+# 判据是「有没有报告引用它」：全库检索只有 `verify_server.py` 自己的
+# `--out` 默认值提到它，**没有任何报告引用**，所以它是副产物而非证据。
+# 验证结果随时可用该脚本重新生成。
+experiments/server_verification.json
