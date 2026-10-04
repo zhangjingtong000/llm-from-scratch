@@ -59,17 +59,48 @@ def test_rounds_are_disjoint():
 
 
 def test_no_gate_written_for_blind_variants():
-    """**纪律检查**：除对照组外，盲测变异不得配 gate。
+    """**纪律检查**：除对照组外，盲测本身不得配 gate。
 
-    这是整个盲测机制的前提。若这条失败，说明有人给盲测变异补了 gate
-    ——那么「盲测检出率」就不再是覆盖估计，而是自我实现的预言。
-    真补了 gate 的正确做法是：把它移出 `BLIND_IDS_ROUND2` 并单独报。
+    这是整个盲测机制的前提。若这条失败，说明有人直接在 `checks` 里
+    给盲测变异补了 gate——那么「盲测检出率」就不再是覆盖估计，
+    而是自我实现的预言。
+
+    ## 「补 gate」的正确做法
+
+    补 gate **不是**往 `Injection.checks` 里加，而是：
+
+      1. 在 `gates.py` 写一条通用 gate
+      2. 登记到 `RECHECK_CHECKS_ROUND2`
+      3. 原变异**保持 `checks=[]`**，它的检出率数字永远不变
+
+    这样两组数字才能同时存在：**原始检出率**（当时真的漏检）
+    与**补 gate 后复检**（补的 gate 有没有效）。
+
+    往 `checks` 里加则会让第一个数字消失——历史被改写，
+    而「我们曾经漏检 7 个形态」这条信息正是整个机制的价值所在。
     """
     built = {inj.id: inj for inj in build_all(ROUND2)}
     offenders = [i for i in ROUND2 if i != CONTROL and built[i].checks]
     assert not offenders, (
-        f"这些盲测变异配了 gate：{offenders}。"
-        f"盲测组只能用手上已有的 gate 去抓。"
+        f"这些盲测变异在 checks 里配了 gate：{offenders}。"
+        f"补 gate 应当登记到 RECHECK_CHECKS_ROUND2，"
+        f"原变异的 checks 必须保持为空。"
+    )
+
+
+def test_backfilled_variants_keep_empty_checks():
+    """第一轮同样：补过 gate 的变异，`checks` 仍是空的。
+
+    与上一条合起来说明：`checks` 记录的是「**设计当时**有没有 gate」，
+    `RECHECK_CHECKS*` 记录的是「**后来**补的 gate 有没有效」。
+    两个字段语义不同，不能互相覆盖。
+    """
+    built = {inj.id: inj for inj in build_all(sorted(BLIND_IDS))}
+    offenders = [i for i in sorted(BLIND_IDS)
+                 if i != "I11" and built[i].checks]
+    assert not offenders, (
+        f"第一轮这些变异的 checks 被写入了：{offenders}。"
+        f"它们的 checks 应当保持为空，补的 gate 在 RECHECK_CHECKS 里。"
     )
 
 
