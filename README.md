@@ -144,9 +144,11 @@ RTX 4060 Laptop 8GB / Python 3.13 / torch 2.6.0+cu124 / bf16 / 单卡。
   `{prefix}_{i:05d}.bin`（uint16）分片，并用 `src/tokenizer/bpe.py` 训练或加载
   tokenizer；`src/data/` 里的抓取/清洗/去重代码在，但语料与 `data/` 不在仓库，
   也没有完整的抓取流水线。
-- **评测只覆盖 loss / perplexity**：`tools/eval.py` 加载 checkpoint 在给定分片上算
-  eval loss 与 ppl，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`；
-  `reports/`、`experiments/` 与其余实验脚本仍不在仓库。
+- **公开版评测工具只覆盖 loss / perplexity**：`tools/eval.py` 加载 checkpoint 在给定
+  分片上算 eval loss 与 ppl，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`；
+  `reports/`、`experiments/` 与其余实验脚本仍不在仓库。开发期还做过 LAMBADA 5,153 条
+  的下游评测：与本项目同一分词器、原生 checkpoint 算最后词 log-likelihood，与 GPT-2
+  （124M）对照 7.33% vs 27.00%（McNemar p=1.1e-14，63 对 4），该部分脚本未随仓库公开。
 - **不含预训练 checkpoint**：208 MB 的 `model.safetensors` 不入库，需自行训练。
   复现路径见上面「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测的
   checkpoint；要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
