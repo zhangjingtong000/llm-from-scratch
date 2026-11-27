@@ -313,6 +313,41 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         if verbose:
             print("[模型] 已启用 activation checkpointing")
 
+    # ---- MoE 负载均衡接线（训练循环之外判定一次）
+    #
+    # ## 这一段修的是「结构齐全、训练路径没接」的静默失效
+    #
+    # `MoEFFN` 的两条均衡路线都实现完了：
+    #   * `bias`     —— `expert_bias` 缓冲 + `update_bias()`（每优化器步末调一次）
+    #   * `aux_loss` —— `last_aux_loss`（必须加进总 loss 才会进 backward）
+    # `Transformer.aux_loss()` 与 `Transformer.update_moe_biases()` 也写好了，
+    # 连 docstring 都写明「训练循环的用法：``loss = out["loss"] + model.aux_loss()``」。
+    # 但**训练入口此前一次都没调过它们**。
+    #
+    # 后果不报错、loss 也不异常：
+    #   * `bias` 路线：`expert_bias` 恒为初始的 0，负载失衡不会自我纠正，
+    #     长训后路由塌缩到少数专家——MoE 退化成稠密模型却仍占 N 倍显存；
+    #   * `aux_loss` 路线：辅助损失算出来了、但从不 backward，
+    #     路由拿不到任何均衡梯度。
+    # 这正是 `MoEFFN` 与 `ModelConfig` 的 MoE 段落里反复点名的
+    # 「塌缩过程不报错」形态，也是审计 gap_a 的 A1 最高优先级项。
+    #
+    # 用 `_raw_model` 另外留一个引用：`torch.compile` 之后 `model` 是
+    # `OptimizedModule`，虽然属性访问会委托，但均衡更新与辅助损失读取
+    # 都是**图外操作**（改 buffer / 取已算好的张量），走原始模块更直接，
+    # 也避免 Dynamo 把无用节点编进图里。
+    _raw_model = model
+    _moe_layers = _raw_model.moe_layers()
+    _moe_modes = sorted({m.cfg.moe_balance for m in _moe_layers}) if _moe_layers else []
+    _moe_aux = "aux_loss" in _moe_modes
+    _moe_bias = "bias" in _moe_modes
+    if _moe_layers and verbose:
+        print(f"[MoE] {len(_moe_layers)} 个 MoE 层，均衡方式 {_moe_modes}；"
+              + ("辅助损失计入总 loss；" if _moe_aux else "辅助损失未启用；")
+              + ("每优化器步更新负载偏置" if _moe_bias else "负载偏置不更新"))
+    # 注：`moe_balance="none"` 是刻意的阴性对照（验证失衡指标确实能发现问题），
+    # 上面的分支会打印「辅助损失未启用；负载偏置不更新」——那是对的，不是漏接线。
+
     n_params = model.n_params()
     breakdown = model.param_breakdown()
     if verbose:
@@ -385,6 +420,7 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     best_eval = float("inf")
     running_loss = 0.0
     loss_count = 0
+    _moe_metrics: dict[str, float] = {}
 
     if start_step and verbose:
         print(f"\n[续训] 从 step {start_step} 继续到 {cfg.max_steps}"
@@ -402,7 +438,14 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
             x, y = dataset.get_batch(cfg.micro_batch_size, device, rng)
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 out = model(x, targets=y)
-                loss = out["loss"] / cfg.grad_accum_steps
+                loss = out["loss"]
+                if _moe_aux:
+                    # 辅助损失系数（`moe_aux_coef`）和 `E` 已经在 `MoEFFN._aux_loss`
+                    # 里乘过，这里只管相加。必须在除以 `grad_accum_steps`
+                    # **之前**加：梯度累积下总 loss 是各 micro 之和除以 N，
+                    # 辅助损失也是同一批 token 产生的，理应同样缩放。
+                    loss = loss + _raw_model.aux_loss()
+                loss = loss / cfg.grad_accum_steps
 
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
@@ -422,6 +465,17 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
             scaler.update()
         else:
             optimizer.step()
+
+        # ---- MoE 负载偏置：每个**优化器步**末更新一次
+        #
+        # 放在 micro-batch 循环之外，而不是每次前向之后：
+        # 梯度累积下前向会跑 `grad_accum_steps` 次，若每次都更新偏置，
+        # 等效步长就变成 `N·γ`，与 `grad_accum` 这个和模型无关的设置纠缠
+        # 在一起（理由见 `Transformer.update_moe_biases` 的 docstring）。
+        # 顺带这一步会清零负载累计量，所以只有在这里调，
+        # `_load_accum` 才不会跨步无限累加。
+        if _moe_bias:
+            _moe_metrics = _raw_model.update_moe_biases()
 
         running_loss += step_loss
         loss_count += 1
@@ -451,6 +505,13 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
                       f"gnorm {float(grad_norm):>6.3f}  "
                       f"{tps:>7.0f} tok/s  mem {mem_mb:>5.0f}MB  "
                       f"{elapsed:>6.1f}s")
+                # 失衡指标必须和 loss 一起出现在日志里。
+                # 只看 loss 无法发现路由塌缩（塌缩时 loss 照样降），
+                # 这正是 `MoEFFN` docstring 说的「必须有可观测指标」。
+                if _moe_bias and _moe_metrics:
+                    print(f"    [MoE] max_vio {_moe_metrics['max_vio']:.3f}  "
+                          f"cv {_moe_metrics['load_cv']:.3f}  "
+                          f"entropy {_moe_metrics['entropy_norm']:.3f}")
 
         # ---- 评估
         if cfg.eval_interval and step > 0 and step % cfg.eval_interval == 0:
@@ -536,6 +597,19 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
         "history": history,
         "eval_history": eval_history,
     }
+
+    if _moe_layers:
+        # MoE 的负载信息必须落进 result，否则「均衡是否在工作」只能靠人肉看日志。
+        # 这里记三类：配置（怎么均衡的）、最后一步的失衡指标、各专家的累计占比。
+        # 非 MoE 模型不产出这个键，避免给既有的 result 结构凭空加字段。
+        result["moe"] = {
+            "n_layers": len(_moe_layers),
+            "balance_modes": _moe_modes,
+            "aux_loss_in_total_loss": _moe_aux,
+            "bias_updated_per_step": _moe_bias,
+            "last_step_metrics": _moe_metrics,
+            "expert_usage": _raw_model.expert_usage(),
+        }
 
     if verbose:
         print("\n[训练完成]")
