@@ -97,13 +97,19 @@ python src/train/pretrain.py --data-dir data/demo --preset tiny \
 2. `tests/test_mtp_cost_scaling.py::test_depth_cost_ratio_matches_one_over_l`——把 GPU
    计时比值硬断言在 `1/L ± 60%`，而 kernel 启动开销随配置漂移，部分配置下必然越界。
 
-本公开精简版不含 `scripts/`，另有 7 个测试模块依赖内部脚本或训练产物，在**模块级跳过**
-（每个文件顶部写明原因）。当前快照实测：**293 项 = 286 passed / 7 skipped / 0 failed**。
+本公开精简版**实测 286 tests / 0 failed / 0 error / 0 skipped**（Python 3.13 + pytest，
+153 秒）。为了让测试真正跑起来而不是跳过，`src/` 里额外收录了三个被测试依赖的模块
+（`artifact_guard.py`、`run_capability_curve.py`、`run_injection_experiment.py`）——
+它们都是自包含的有效入口，不依赖未公开的数据或训练产物。
+
+> 之所以和原始仓库的 363 项对不上：`reports/`、`experiments/`、`scripts/` 里的那部分
+> 实验脚本与产物没有公开，对应测试也不在本仓库。
 
 ## 已知限制
 
 - **不含数据处理管线**：`src/data/` 的抓取/清洗/去重代码在，但语料与 `data/` 不在仓库。
-- **不含评测脚本与实验记录**：`reports/`、`experiments/`、`scripts/` 均未公开。
+- **不含评测脚本与实验记录**：`reports/`、`experiments/` 未公开；`scripts/` 只收了三个
+  被测试依赖的自包含模块（已放进 `src/`），其余实验脚本不在仓库。
 - **不含预训练 checkpoint**：208 MB 的 `model.safetensors` 不入库，需自行训练；
   生成用的 tokenizer 同理。
 - 部分文档字符串会引用内部报告路径，这些报告不在本仓库中。
