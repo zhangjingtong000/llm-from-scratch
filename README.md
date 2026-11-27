@@ -97,13 +97,14 @@ python src/train/pretrain.py --data-dir data/demo --preset tiny \
 2. `tests/test_mtp_cost_scaling.py::test_depth_cost_ratio_matches_one_over_l`——把 GPU
    计时比值硬断言在 `1/L ± 60%`，而 kernel 启动开销随配置漂移，部分配置下必然越界。
 
-本公开精简版**实测 286 tests / 0 failed / 0 error / 0 skipped**（Python 3.13 + pytest，
-153 秒）。为了让测试真正跑起来而不是跳过，`src/` 里额外收录了三个被测试依赖的模块
-（`artifact_guard.py`、`run_capability_curve.py`、`run_injection_experiment.py`）——
-它们都是自包含的有效入口，不依赖未公开的数据或训练产物。
+本公开精简版**实测 286 tests / 0 failed / 0 error**（Python 3.13 + pytest，约 150 秒）。
 
-> 之所以和原始仓库的 363 项对不上：`reports/`、`experiments/`、`scripts/` 里的那部分
-> 实验脚本与产物没有公开，对应测试也不在本仓库。
+陌生人 clone 后能直接跑完，靠的是 `tests/conftest.py`：当 `scripts/` 或 `experiments/`
+目录不存在时，它会在 collection 阶段忽略依赖它们的 7 个测试文件，并在 pytest 头部打印
+被忽略的清单。这样不会被导入错误卡死；等你把内部目录放回来，忽略会自动失效。
+
+> 原始完整仓库（含 `scripts/` 与训练产物）实测 363 collected / 361 passed / 2 failed，
+> 两条红的说明见下。
 
 ## 已知限制
 
