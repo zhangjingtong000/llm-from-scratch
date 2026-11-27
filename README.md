@@ -63,6 +63,25 @@ merge 序列）、过程可观测（每轮 merge 频次与压缩率）、特殊 
 | 评估 loss | **5.9321 → 3.6304** |
 | 峰值显存 | 2,674 MB |
 
+## 前置要求
+
+跑完整功能需要 NVIDIA GPU、自备语料与自训权重。只想验证链路通不通，一块消费级显卡就够了：
+`pytest` 与「三分钟复现」都不需要外部语料，后者只要一个纯文本文件。
+
+- **运行环境**：Python 3.13，`torch 2.6.0+cu124`、`numpy`、`regex`。Windows 上 Triton 官方
+  不发轮子，另装 `triton-windows==3.2.0.post21 --no-deps`（命令见「快速开始」）。
+- **GPU**：FlashAttention 的 Triton kernel 与训练循环需要 NVIDIA GPU，直接编译 kernel 的
+  用例在没有 CUDA 的机器上跑不了。本文所有实测数字都来自单卡 RTX 4060 Laptop 8GB。
+- **语料**：仓库自带 `tools/prepare_corpus.py`，把纯文本 / jsonl 转成 uint16 分片，并训练
+  或加载 BPE tokenizer，这是「最小可运行」的入口。大规模语料的抓取、清洗、去重没有
+  编排好的流水线与配套语料：`src/data/` 下 `fetch.py`、`clean.py`、`dedup.py`、
+  `quality.py`、`contamination.py`、`pipeline_stats.py` 是这些环节的实现（`tests/test_clean.py`、
+  `tests/test_dedup.py` 覆盖其中的规则），但 `data/` 与原始语料不入库，也不含把它们
+  串成一条命令的编排脚本。
+- **权重**：不含预训练 checkpoint（208 MB 的 `model.safetensors` 不入库），需自行训练。
+  最快的路径是「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测 checkpoint；
+  要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
+
 ## 快速开始
 
 ```bash
@@ -118,6 +137,21 @@ RTX 4060 Laptop 8GB / Python 3.13 / torch 2.6.0+cu124 / bf16 / 单卡。
 这组数字证明的是**链路可用**，不是模型质量：20 步、0.56M 参数、几百字语料重复出的
 200 万 token，只够看 loss 往下走。0.1B 那一组见上表。
 
+## 评测
+
+公开版的评测工具只做自回归评测：`tools/eval.py` 加载 checkpoint，在给定分片上算 eval loss
+与 perplexity，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`。
+
+```bash
+python tools/eval.py --checkpoint runs/demo/tiny_min.pt --data-dir data/demo \
+    --prefix val --seq-len 256 --batch-size 8 --batches 10 --out runs/demo/eval.json
+```
+
+开发期还做过 LAMBADA 下游评测，回答的是「这个模型除了 loss 还会什么」：取 LAMBADA 测试集
+5,153 条，用与本项目相同的分词器，在原生 checkpoint 上算目标词最后位置的 log-likelihood
+并与其他候选比。结果对照 GPT-2（124M）为 **7.33% vs 27.00%**（McNemar p=1.1e-14，63 对 4）。
+该评测脚本、`reports/` 与 `experiments/` 不随仓库公开：它们绑在一次性实验编排与 0.1B 权重
+产物上，脱离内部目录无法复现，公开一个跑不出同样数字的脚本没有意义。
 
 ## 测试
 
@@ -134,27 +168,6 @@ RTX 4060 Laptop 8GB / Python 3.13 / torch 2.6.0+cu124 / bf16 / 单卡。
 陌生人 clone 后能直接跑完，靠的是 `tests/conftest.py`：当 `scripts/` 或 `experiments/`
 目录不存在时，它会在 collection 阶段忽略依赖它们的 7 个测试文件，并在 pytest 头部打印
 被忽略的清单。这样不会被导入错误卡死；等你把内部目录放回来，忽略会自动失效。
-
-> 原始完整仓库（含 `scripts/` 与训练产物）实测 363 collected / 361 passed / 2 failed，
-> 两条红的说明见下。
-
-## 已知限制
-
-- **数据管线只到「最小可运行」**：`tools/prepare_corpus.py` 把纯文本 / jsonl 变成
-  `{prefix}_{i:05d}.bin`（uint16）分片，并用 `src/tokenizer/bpe.py` 训练或加载
-  tokenizer；`src/data/` 里的抓取/清洗/去重代码在，但语料与 `data/` 不在仓库，
-  也没有完整的抓取流水线。
-- **公开版评测工具只覆盖 loss / perplexity**：`tools/eval.py` 加载 checkpoint 在给定
-  分片上算 eval loss 与 ppl，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`；
-  `reports/`、`experiments/` 与其余实验脚本仍不在仓库。开发期还做过 LAMBADA 5,153 条
-  的下游评测：与本项目同一分词器、原生 checkpoint 算最后词 log-likelihood，与 GPT-2
-  （124M）对照 7.33% vs 27.00%（McNemar p=1.1e-14，63 对 4），该部分脚本未随仓库公开。
-- **不含预训练 checkpoint**：208 MB 的 `model.safetensors` 不入库，需自行训练。
-  复现路径见上面「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测的
-  checkpoint；要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
-- 文档字符串里指向内部报告路径的悬空引用已清理为中性描述；`src/model/` 与
-  `src/kernels/` 的核心实现按约束未改动。
-
 
 ## 许可
 
