@@ -224,7 +224,7 @@ def _build_i3() -> Injection:
     return Injection(
         id="I3", layer="L5", mechanism=["B3", "B4"],
         title="verifier 判据从精确匹配放宽为包含匹配",
-        claims="「格式遵循能力」的高估，直接误导 Agent 课程设计",
+        claims="「格式遵循能力」的高估，直接误导 Agent 任务设计",
         reference={"loose": inj_gold, "strict": inj_gold, "gold": inj_gold},
         injected={"loose": inj_loose, "strict": inj_strict, "gold": inj_gold},
         silence={
