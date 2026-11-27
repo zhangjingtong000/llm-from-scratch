@@ -1025,7 +1025,7 @@ def gate_g1_kv_cache_consistency(
 # 与 SF-17（协议敏感性）同类，但针对的是**指标本身的语义**，
 # 而不是测量方法的选择。
 #
-# 详见 `reports/推测解码_测量方法学.md`。
+# 判据与测量协议见下面各 gate 的 docstring。
 
 
 def gate_g5_metric_independence(

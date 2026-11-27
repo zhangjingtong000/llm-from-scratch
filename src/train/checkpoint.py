@@ -21,8 +21,8 @@ M7（后训练）与 M8（Agent）的实验最初基于**随机初始化**的模
     from train.checkpoint import load_pretrained
 
     model, tok, meta = load_pretrained(
-        "experiments/checkpoints/0.1b-official.pt",
-        tokenizer_path="experiments/tokenizers/vocab-32k.json",
+        "runs/checkpoints/pretrain.pt",
+        tokenizer_path="data/tokenizer.json",
         device="cuda",
     )
 """

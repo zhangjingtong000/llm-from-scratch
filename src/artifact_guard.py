@@ -2,10 +2,10 @@
 
 ## 为什么要有这个模块
 
-实测踩过一次真实事故（见 `架构升级_QKNorm与推测解码.md` §4.6）：
+实测踩过一次真实事故（细节见本模块守护的那个场景）：
 
-    run_mtp_selfdraft.py --seeds 0,1   → experiments/mtp_selfdraft.json（2 seed）
-    run_mtp_selfdraft.py --seeds 0     → 同一个路径被覆盖成 1 seed
+    run_xxx.py --seeds 0,1   → 结果文件 A（2 seed）
+    run_xxx.py --seeds 0     → 同一个路径被覆盖成 1 seed
 
 报告引用的 2-seed 均值是真的（来自当时的实测输出），但产物不再支持它，
 事后核对必然对不上。而现有的报告一致性检查只查**报告之间**，抓不到这个。

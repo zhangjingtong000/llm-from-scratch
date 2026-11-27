@@ -86,7 +86,7 @@ CHINESE_STOPWORDS = {
 class HeuristicConfig:
     """启发式过滤的阈值配置。
 
-    阈值的选取依据来自语料探查（见 reports/M1 报告）。
+    阈值取自通用启发式（Gopher 等）与语料探查，可按实际语料调整。
     """
 
     # 最小/最大文档长度

@@ -5,7 +5,7 @@
   - `gates`      : 六层检测 gate 的实现（G0–G6），每条都是可执行的断言
   - `injections` : 把已知失效重新注入的算子，用于测量 gate 的检出率
 
-背景与分类法见 `reports/静默失效登记册.md`。
+背景与分类法：把已知的静默失效逐条登记，并为每类配一个可执行的检测 gate。
 """
 
 from __future__ import annotations

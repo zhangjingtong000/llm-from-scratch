@@ -72,20 +72,52 @@ pip install triton-windows==3.2.0.post21 --no-deps     # Windows：官方无发�
 
 跑测试：`python -m pytest -q`
 
-最小训练（不需要真实语料，先造一个 uint16 token 分片）：
+三步从零跑通「造数据 → 训几十步 → 评测」：
 
 ```bash
-python - <<'PY'
-import numpy as np, pathlib
-p = pathlib.Path("data/demo"); p.mkdir(parents=True, exist_ok=True)
-np.random.randint(0, 32000, size=2_000_000, dtype=np.uint16).tofile(p / "train_00000.bin")
-PY
+# 1) 造数据：一个纯文本 / jsonl 文件 -> uint16 分片 + BPE tokenizer
+#    --target-tokens 会重复语料补齐到 200 万 token（够跑冒烟训练）
+python tools/prepare_corpus.py --input corpus.txt --out-dir data/demo \
+    --prefix train --tokenizer data/demo/tokenizer.json --vocab-size 2048 \
+    --target-tokens 2000000 --val-ratio 0.05 --val-prefix val
+
+# 2) 训几十步（--vocab-size 需 >= tokenizer 实际词表，小语料通常学不满）
 python src/train/pretrain.py --data-dir data/demo --preset tiny \
-    --max-steps 50 --seq-len 256 --micro-batch 4 --grad-accum 1 --dtype bf16
+    --vocab-size 2048 --max-steps 20 --seq-len 256 --micro-batch 8 \
+    --grad-accum 1 --dtype bf16 --out-dir runs/demo --run-name tiny_min
+
+# 3) 在 val 分片上算 eval loss 与 perplexity
+python tools/eval.py --checkpoint runs/demo/tiny_min.pt --data-dir data/demo \
+    --prefix val --seq-len 256 --batch-size 8 --batches 10 \
+    --out runs/demo/eval.json
 ```
 
+同样的三步可以用一条命令跑完：`bash tools/train_min.sh`（Git Bash / WSL / Linux / macOS）。
+脚本会自动把模型词表对齐到 tokenizer 的实际词表。
+
 分片格式为 `{prefix}_{i:05d}.bin`（uint16，`TokenDataset` 用 `np.memmap` 读）。训练入口
-就是 `src/train/pretrain.py`；本公开版**不含 `scripts/` 下的训练/生成/评测脚本**。
+是 `src/train/pretrain.py`；数据准备与评测由 `tools/prepare_corpus.py`、`tools/eval.py`
+提供；`scripts/` 下的一次性实验脚本不在仓库。
+
+## 三分钟复现（实测）
+
+`bash tools/train_min.sh` 一次跑完「造 200 万 token → 训 20 步 → eval」。实测环境：
+RTX 4060 Laptop 8GB / Python 3.13 / torch 2.6.0+cu124 / bf16 / 单卡。
+
+| 项 | 值 |
+| --- | --- |
+| 参数量 | **556,032**（`preset=tiny`，d_model 128，2 层，词表 1,011） |
+| 数据 | **2,000,000 token**（1.9M train / 0.1M val，词表 1,011 的 BPE） |
+| 训练步数 | **20** 步 × 2,048 token = 40,960 token |
+| 训练耗时 | **2.5 s**（16,462 token/s） |
+| 峰值显存 | **67 MB**（reserved 104 MB） |
+| loss | **6.9425 → 6.2853**（step 0→10），eval@10 = 6.2024，最终 eval 5.0225 |
+| val 评测 | **loss 5.0240 / ppl 152.0**（20,480 token） |
+| 端到端 | **24 s**（含训练 tokenizer 与写 200 万分片） |
+
+这组数字证明的是**链路可用**，不是模型质量：20 步、0.56M 参数、几百字语料重复出的
+200 万 token，只够看 loss 往下走。0.1B 那一组见上表。
+
 
 ## 测试
 
@@ -108,12 +140,19 @@ python src/train/pretrain.py --data-dir data/demo --preset tiny \
 
 ## 已知限制
 
-- **不含数据处理管线**：`src/data/` 的抓取/清洗/去重代码在，但语料与 `data/` 不在仓库。
-- **不含评测脚本与实验记录**：`reports/`、`experiments/` 未公开；`scripts/` 只收了三个
-  被测试依赖的自包含模块（已放进 `src/`），其余实验脚本不在仓库。
-- **不含预训练 checkpoint**：208 MB 的 `model.safetensors` 不入库，需自行训练；
-  生成用的 tokenizer 同理。
-- 部分文档字符串会引用内部报告路径，这些报告不在本仓库中。
+- **数据管线只到「最小可运行」**：`tools/prepare_corpus.py` 把纯文本 / jsonl 变成
+  `{prefix}_{i:05d}.bin`（uint16）分片，并用 `src/tokenizer/bpe.py` 训练或加载
+  tokenizer；`src/data/` 里的抓取/清洗/去重代码在，但语料与 `data/` 不在仓库，
+  也没有完整的抓取流水线。
+- **评测只覆盖 loss / perplexity**：`tools/eval.py` 加载 checkpoint 在给定分片上算
+  eval loss 与 ppl，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`；
+  `reports/`、`experiments/` 与其余实验脚本仍不在仓库。
+- **不含预训练 checkpoint**：208 MB 的 `model.safetensors` 不入库，需自行训练。
+  复现路径见上面「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测的
+  checkpoint；要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
+- 文档字符串里指向内部报告路径的悬空引用已清理为中性描述；`src/model/` 与
+  `src/kernels/` 的核心实现按约束未改动。
+
 
 ## 许可
 

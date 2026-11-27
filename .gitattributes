@@ -1,0 +1,3 @@
+# shell 脚本必须保持 LF：Git Bash / WSL / Linux 的 bash 会把 CRLF 的
+# `set -euo pipefail`、`fi`、`done` 当成带 \r 的非法 token。
+*.sh text eol=lf

@@ -76,7 +76,7 @@ def assert_not_archive(path: Path) -> None:
     归档的 91 份是冻结的历史原件，有逐字节校验
     （`scripts/verify_archive_integrity.py` 的 A4）。
 
-    这个脚本原先固定重写 `archive/静默失效注入实验.md`，
+    这个脚本原先固定重写归档目录下的那份报告，
     于是每跑一次就破坏一次归档——**而检查一直都在**，
     只是它跑在脚本之后：检查能发现破坏，却拦不住破坏。
 
@@ -492,7 +492,7 @@ def main() -> int:
 
     # ## 不能写进 archive/（2026-10-04 修）
     #
-    # 原先这里固定重写 `reports/archive/静默失效注入实验.md`。
+    # 原先这里固定重写归档目录下的报告文件。
     # 但归档的 91 份是**冻结的历史原件**，有逐字节校验
     # （`scripts/verify_archive_integrity.py` 的 A4：须与提交 ec8265b 一致）。
     #

@@ -73,7 +73,7 @@ class PipelineTracker:
                     continue
                 st.n_docs_out += 1
                 st.chars_out += len(cleaned)
-        tracker.save("experiments/pipeline_report.json")
+        tracker.save("runs/pipeline_report.json")
         print(tracker.funnel_text())
     """
 

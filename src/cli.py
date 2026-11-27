@@ -6,7 +6,7 @@
 
   - `scripts/` 下 **147 个** 一次性脚本，每个自带 argparse，参数风格不统一
   - `src/` 下 6 个模块带 `if __name__ == "__main__"`，各写各的
-  - `experiments/` 下的记录只能靠 `src/experiment.py` 用 `--report` 查
+  - 实验记录只能靠 `src/experiment.py` 用 `--report` 查
 
 结果是**没有一个地方能回答「这个项目能做什么」**。
 新人（或三个月后的自己）只能靠翻目录。
@@ -117,7 +117,7 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "pipeline-chunked": ("分块驱动数据管线（逐块落盘，支持续跑）", []),
     "export-configs": ("从实验记录导出配置文件", []),
     "infer-configs": ("从脚本源码推断缺失的训练超参", []),
-    "results": ("浏览与对比 experiments/ 下的原始结果文件", []),
+    "results": ("浏览与对比实验记录里的原始结果文件", []),
 }
 
 

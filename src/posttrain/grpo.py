@@ -26,8 +26,7 @@ GRPO 用**组内相对奖励**取代绝对奖励，不需要 value network：
   - **DAPO**（arXiv 2503.14476）式(11) 因此提出 dynamic sampling：
     过采样并丢弃 accuracy = 0 与 accuracy = 1 的 prompt。
 
-本项目实测（`experiments/difficulty_ladder.json` +
-`experiments/temperature_variance.json`）：
+本项目实测（运行产物未随仓库发布）：
 
   - 只调难度：最佳档位（a∈0..19, b∈0..9）的可用题只有 **6%**；
   - **加入采样温度**：同一档在 T=1.5 上跳到 **46%**。
@@ -52,7 +51,7 @@ GRPO 用**组内相对奖励**取代绝对奖励，不需要 value network：
 ## 用法
 
     python -m src.posttrain.grpo --tokenizer ... --pretrained ... \\
-        --max-steps 200 --out experiments/grpo_L1.json
+        --max-steps 200 --out runs/grpo_L1.json
 """
 
 from __future__ import annotations

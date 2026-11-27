@@ -57,7 +57,7 @@ def _git_commit() -> str:
 
     ## 一个真实的 bug（本轮修复）
 
-    原实现把 `cwd` 设成了 `DEFAULT_STORE_ROOT`（即 `experiments/`），
+    原实现把 `cwd` 设成了 `DEFAULT_STORE_ROOT`（实验库根目录），
     而不是仓库根。实测结果是 **60 条记录的 `git_commit` 全是 `'no-git'`**。
 
     **后果比「少一个字段」严重**：项目自评「研究方法」这一维度为强，
