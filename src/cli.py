@@ -281,14 +281,17 @@ HANDLERS = {
 
 # 示例：每条都经过实际执行验证（`llm train --config ...` 以前会因为
 # `--data-dir` 是 required 而直接退出码 2，现在配置文件里的 data_dir 会
-# 作为默认值生效，所以 `--config` 的用法成立；不带 config 时用仓库自带的
-# data/demo 跑两步 CPU 训练，是真正不依赖任何外部产物的一条）。
+# 作为默认值生效，所以 `--config` 的用法成立；不带 config 时先用
+# `tools/prepare_corpus.py` 造出 data/demo（data/ 不入库，仓库里没有这份
+# 数据），再跑两步 CPU 训练，是真正不依赖任何外部产物的一条）。
 EXAMPLES: list[str] = [
     "llm info                                  # 项目体检",
     "llm audit                                 # 静默失效注入：检出率 / 假警报率",
     "llm agent --tasks 2                       # dry-run：打印可验证任务套件",
     "llm scaling --demo                        # 校准拟合器（合成数据）",
     "llm records --report summary              # 实验库汇总",
+    "python tools/prepare_corpus.py --input <你的语料.txt> --out-dir data/demo \\",
+    "    --prefix train --tokenizer data/demo/tokenizer.json --vocab-size 2048",
     "llm train --data-dir data/demo --preset tiny \\",
     "    --vocab-size 512 --seq-len 64 --max-steps 2 --device cpu",
     "",

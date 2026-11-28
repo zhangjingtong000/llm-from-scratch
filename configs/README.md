@@ -17,7 +17,7 @@
 | `pretrain_0.1b_mtp.json` | 0.1B + MTP（与 0.1b 逐字段配对） | 同上 |
 | `vocab_bpb_scan.json` | 跨词表 bpb 受控对照 | `experiments/` 下的运行产物 |
 
-`experiments/` 是运行产物目录，不随仓库发布（见 README「前置要求」）：
+`experiments/` 是运行产物目录，不随仓库发布（见 README「目录结构」）：
 配置文件本身可以独立复跑，但复跑结果不会与开发期的产物逐位相同。
 
 **三个 pretrain 配置里的路径也都不存在**——`tokenizer`
@@ -36,7 +36,12 @@ python -m src.train.pretrain --config configs/pretrain_0.1b.json
 python -m src.train.pretrain --config configs/pretrain_0.1b.json `
     --data-dir <你自备的 tokenized 目录> --data-prefix <分片前缀>
 
-# 完全自包含的冒烟（用仓库自带的 data/demo，不读任何配置）：
+# 先造 data/demo（仓库不自带：data/ 整目录在 .gitignore 里，git ls-files 无 data/ 文件）：
+python tools/prepare_corpus.py --input <语料.txt> --out-dir data/demo --prefix train `
+    --tokenizer data/demo/tokenizer.json --vocab-size 2048 --target-tokens 2000000 `
+    --val-ratio 0.05 --val-prefix val
+
+# 完全自包含的冒烟（用上一步造出的 data/demo，不读任何配置）：
 python -m src.train.pretrain --data-dir data/demo --preset tiny `
     --vocab-size 512 --seq-len 64 --max-steps 2 --device cpu
 ```

@@ -41,8 +41,10 @@ regex==2026.5.9
 #
 # 注意：仓库**不含** `data/tokenized/` 这类训练语料，`configs/` 里的
 # `data_dir` / `data_prefix` 指向的是开发期产物。要重跑管线得自己准备语料
-# （`tools/prepare_corpus.py` 可以从一个纯文本/jsonl 文件造出分片），
-# 或者直接用仓库自带的 `data/demo/` 跑冒烟。
+# （`tools/prepare_corpus.py` 可以从一个纯文本/jsonl 文件造出分片）。
+# 仓库**不含** `data/demo/`（`data/` 整目录被 .gitignore 忽略），
+# 想跑冒烟请先 `python tools/prepare_corpus.py --input <语料> --out-dir data/demo`，
+# 再造出 `train_*.bin` 与 `val_*.bin`。
 datasets==5.0.1
 # 注：`requests` 曾被列在这里，但全仓没有任何 `import requests`
 # （HTTP 服务是标准库 http.server；数据下载走 datasets）。

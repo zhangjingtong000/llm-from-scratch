@@ -30,19 +30,25 @@ loss 训下来的人。运行期只依赖 `torch` / `numpy` / `regex`，不引 `
 pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu124
 pip install -e .
 llm                                   # 列出 12 个子命令
-bash tools/train_min.sh               # 约 10 秒：造 200 万 token → 训 20 步 → eval
+
+# data/ 不入库，仓库里没有 data/demo：先用自己的语料把它造出来
+python tools/prepare_corpus.py --input corpus.txt --out-dir data/demo --prefix train \
+    --tokenizer data/demo/tokenizer.json --vocab-size 2048 --target-tokens 2000000 \
+    --val-ratio 0.05 --val-prefix val
+llm train --data-dir data/demo --preset tiny \
+    --vocab-size 512 --seq-len 64 --max-steps 2 --device cpu   # 两步 CPU 冒烟
+
+bash tools/train_min.sh               # 或者一条命令：造 200 万 token → 训 20 步 → eval
 ```
+
+`data/demo` 不在仓库里：`data/` 整体被 `.gitignore` 忽略，`git ls-files` 里没有任何 `data/` 文件，
+所以凡是用到 `data/demo` 的示例都**先跑一次 `tools/prepare_corpus.py`**（`--input` 换成自己的纯文本 / jsonl）。
 
 `train_min.sh` 一次跑完「造数据 → 训练 → 评测」，产物在 `data/tiny_min/` 与 `runs/tiny_min/`。
 Windows 上 `python3` 若指向 Microsoft Store 占位符，改用 `PYTHON=python bash tools/train_min.sh`。
 
-训练自己的语料：
-
-```bash
-python tools/prepare_corpus.py --input corpus.txt --out-dir data/demo --prefix train \
-    --tokenizer data/demo/tokenizer.json --vocab-size 2048 --target-tokens 2000000 \
-    --val-ratio 0.05 --val-prefix val
-```
+训练自己的语料：把上面 `prepare_corpus.py` 的 `--input` 指向自己的语料，
+`--out-dir` / `--prefix` 换成想放的目录与分片前缀即可。
 
 Triton 是可选依赖：Linux / macOS 用 `pip install triton==3.2.0`，Windows 用
 `pip install "triton-windows==3.2.0.post21" --no-deps`（必须带 `--no-deps`）。不装时
