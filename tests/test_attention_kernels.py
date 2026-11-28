@@ -33,7 +33,7 @@ Attention kernel 是同类风险的高发区，因为：
 若只做"前向形状 + max_err"检查会全部漏掉。
 
 运行：
-    E:\\Python313\\python.exe tests/test_attention_kernels.py
+    python tests/test_attention_kernels.py      # 或 pytest tests/test_attention_kernels.py
 """
 
 from __future__ import annotations
@@ -44,9 +44,18 @@ import traceback
 from functools import wraps
 from pathlib import Path
 
+import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+# triton 是可选依赖（见 README「前置要求」）：没有它时 `kernels.attention`
+# 在顶层 `import triton` 就失败。若这里不在**导入它之前**先跳过，
+# 缺失 triton 的环境会在 pytest 收集阶段整片崩掉（ModuleNotFoundError），
+# 而不是显示为 skipped。
+pytest.importorskip(
+    "triton", reason="未安装 triton（Windows 需 triton-windows，见 README 前置要求）"
+)
 
 from kernels.attention import (  # noqa: E402
     attention_fa2,
@@ -59,6 +68,13 @@ from kernels.attention import (  # noqa: E402
 )
 
 DEVICE = "cuda"
+
+# triton 存在但 CUDA 不可用（例如 CPU-only 的 torch）时同样要跳过，
+# 否则 `device="cuda"` 会让每个用例都以 RuntimeError 结束。
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="这些 kernel 用例需要可用的 CUDA 设备",
+)
 
 # 三个 kernel 的统一入口
 KERNELS = {
@@ -703,6 +719,9 @@ def main() -> int:
     print("=" * 78)
     print("Triton Attention Kernel 正确性测试")
     print("=" * 78)
+    if not torch.cuda.is_available():
+        print("!! 没有可用的 CUDA 设备，本文件的用例无法运行（跳过）")
+        return 0
     print(f"  PyTorch  : {torch.__version__}")
     print(f"  GPU      : {torch.cuda.get_device_name(0)}")
     print(f"  Triton   : {__import__('triton').__version__}")

@@ -10,9 +10,29 @@ from __future__ import annotations
 
 import sys
 
+import pytest
 import torch
-import triton
-import triton.language as tl
+
+# triton 是**可选**依赖（requirements.txt 故意不含它：Windows 上官方 triton
+# 没有发行版，只能装第三方 triton-windows 且必须 --no-deps）。
+#
+# 因此**不能在模块顶层直接 `import triton`**：没有 triton 的机器会在
+# pytest 的**收集阶段**抛 ModuleNotFoundError，整个套件直接崩掉，
+# 而不是把这些用例报成 skipped。
+#
+# `pytest.importorskip` 在收集期生效：缺 triton 时本模块整体记为 skipped，
+# 且跳过原因会打印出来（可见的跳过，不是静默消失）。
+triton = pytest.importorskip(
+    "triton", reason="未安装 triton（Windows 需 triton-windows，见 README 前置要求）"
+)
+import triton.language as tl  # noqa: E402
+
+# 本文件全部用例在 device="cuda" 上执行：有 triton 但没有 GPU 时（例如
+# CPU-only 的 torch）必须跳过，否则会以 RuntimeError 而非 skip 结束。
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="这些 kernel 用例需要可用的 CUDA 设备",
+)
 
 
 @triton.jit
