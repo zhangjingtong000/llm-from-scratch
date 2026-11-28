@@ -82,11 +82,21 @@ merge 序列）、过程可观测（每轮 merge 频次与压缩率）、特殊 
 - **GPU**：FlashAttention 的 Triton kernel 与训练循环需要 NVIDIA GPU，直接编译 kernel 的
   用例在没有 CUDA 的机器上跑不了。本文所有实测数字都来自单卡 RTX 4060 Laptop 8GB。
 - **语料**：仓库自带 `tools/prepare_corpus.py`，把纯文本 / jsonl 转成 uint16 分片，并训练
-  或加载 BPE tokenizer，这是「最小可运行」的入口。大规模语料的抓取、清洗、去重没有
-  编排好的流水线与配套语料：`src/data/` 下 `fetch.py`、`clean.py`、`dedup.py`、
-  `quality.py`、`contamination.py`、`pipeline_stats.py` 是这些环节的实现（`tests/test_clean.py`、
-  `tests/test_dedup.py` 覆盖其中的规则），但 `data/` 与原始语料不入库，也不含把它们
-  串成一条命令的编排脚本。
+  或加载 BPE tokenizer，这是「最小可运行」的入口。
+  各环节的实现与编排都在：`src/data/` 下 `fetch.py`、`clean.py`、`dedup.py`、`quality.py`、
+  `contamination.py`、`pipeline_stats.py`（`tests/test_clean.py`、`test_dedup.py` 覆盖规则），
+  **`tools/build_corpus.py` 把它们串成一条命令**：
+
+  ```bash
+  python tools/build_corpus.py --input raw.jsonl --out-dir data/clean \
+      --dedup minhash --contamination-eval evals/test.jsonl
+  ```
+
+  跑完得到 `corpus.jsonl` 与 `pipeline-stats.json`（每个阶段的留存率、丢弃原因、耗时）。
+  两个需要注意的地方：**`--quality heuristic` 是 Gopher 英文规则**（按空格分词），
+  中文语料会被整批判负——脚本检测到中日韩字符占比 > 50% 会直接警告，中文语料请加
+  `--skip-quality` 或改用 `--quality nsfw`；**污染检测只报告不删**，删不删是人的决定。
+  `data/` 与原始语料不入库。
 - **权重**：不含预训练 checkpoint（208 MB 的 `model.safetensors` 不入库），需自行训练。
   最快的路径是「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测 checkpoint；
   要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
