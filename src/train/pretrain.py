@@ -220,7 +220,7 @@ def train(cfg: TrainConfig, verbose: bool = True) -> dict:
     # ---- 数据
     dataset = TokenDataset(cfg.data_dir, seq_len=cfg.seq_len, prefix=cfg.data_prefix)
     if verbose:
-        print(f"[数据] {len(dataset):,} 个不重叠块 "
+        print(f"[数据] {len(dataset):,} 个等长块（有放回随机采样） "
               f"({dataset.total_tokens/1e6:.1f}M tokens)")
 
     # ---- 模型
@@ -730,26 +730,126 @@ def save_checkpoint(
     return path
 
 
+# ================================================================ 配置 -> 默认值
+#
+# 配置文件的顶层字段名与命令行参数名**并不一一对应**
+# （``micro_batch_size`` ↔ ``--micro-batch``），所以这里显式列出映射，
+# 而不是靠字符串变形去猜。靠猜的后果是拼错不报错、只是**静默不生效**——
+# 这正是本文件曾经的样子：``--config`` 只被用来读 ``model``，
+# ``data_dir`` / ``data_prefix`` / ``seq_len`` / ``max_steps`` / ``lr``
+# 全部被丢掉，于是 `python -m src.cli train --config configs/xxx.json`
+# 要么直接报「缺少 --data-dir」，要么补上后按 argparse 默认值训练。
+_CONFIG_TO_ARG: dict[str, str] = {
+    "data_dir": "data_dir",
+    "data_prefix": "data_prefix",
+    "seq_len": "seq_len",
+    "micro_batch_size": "micro_batch",
+    "grad_accum_steps": "grad_accum",
+    "max_steps": "max_steps",
+    "lr": "lr",
+    "min_lr_ratio": "min_lr_ratio",
+    "weight_decay": "weight_decay",
+    "beta1": "beta1",
+    "beta2": "beta2",
+    "grad_clip": "grad_clip",
+    "warmup_steps": "warmup_steps",
+    "lr_schedule": "lr_schedule",
+    "dtype": "dtype",
+    "eval_interval": "eval_interval",
+    "eval_steps": "eval_steps",
+    "log_interval": "log_interval",
+    "save_interval": "save_interval",
+    "seed": "seed",
+    "device": "device",
+    "out_dir": "out_dir",
+    "run_name": "run_name",
+}
+
+
+def _config_arg_defaults(cfg: dict) -> dict[str, object]:
+    """把配置文件映射成 argparse 默认值（命令行显式参数仍然优先）。"""
+    defaults: dict[str, object] = {}
+    for key, dest in _CONFIG_TO_ARG.items():
+        if cfg.get(key) is not None:
+            defaults[dest] = cfg[key]
+
+    model = cfg.get("model") or {}
+    if model.get("vocab_size") is not None:
+        defaults["vocab_size"] = model["vocab_size"]
+
+    # 布尔项语义相反：配置里是 `grad_checkpointing`，命令行走的是
+    # `--no-checkpointing`。直接按同名回填会把开关反过来。
+    if cfg.get("grad_checkpointing") is not None:
+        defaults["no_checkpointing"] = not bool(cfg["grad_checkpointing"])
+    if cfg.get("compile_model") is not None:
+        defaults["compile"] = bool(cfg["compile_model"])
+    return defaults
+
+
 def main() -> int:
     import argparse
 
+    # ---- 第一遍解析：只找出 --config
+    #
+    # argparse 的 default 必须在构造解析器时确定，而配置文件要到解析出
+    # 路径之后才能读。因此先只解析 `--config`，再把配置回填成默认值，
+    # 最后正式解析一遍——命令行显式给出的参数会覆盖配置（显式优于隐式）。
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--config", default="")
+    known, _ = pre.parse_known_args()
+
+    cfg_file: dict = {}
+    defaults: dict[str, object] = {}
+    if known.config:
+        from config import load_config, validate_pretrain_config
+
+        cfg_file = load_config(known.config)
+        problems = validate_pretrain_config(cfg_file)
+        if problems:
+            print("[配置校验] 发现语义问题：")
+            for p in problems:
+                print(f"  - {p}")
+            raise SystemExit("拒绝启动：请先修正上述配置")
+        defaults = _config_arg_defaults(cfg_file)
+
+    def df(key: str, fallback: object) -> object:
+        """取配置文件里的值（缺失则用命令行默认值）。"""
+        return defaults.get(key, fallback)
+
     ap = argparse.ArgumentParser(description="预训练")
-    ap.add_argument("--data-dir", required=True)
-    ap.add_argument("--data-prefix", default="train")
-    ap.add_argument("--seq-len", type=int, default=512)
-    ap.add_argument("--micro-batch", type=int, default=4)
-    ap.add_argument("--grad-accum", type=int, default=16)
-    ap.add_argument("--max-steps", type=int, default=1000)
-    ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--vocab-size", type=int, default=32000)
+    ap.add_argument("--data-dir", default=df("data_dir", ""),
+                    required="data_dir" not in defaults,
+                    help="tokenized .bin 目录（--config 里给了 data_dir 时可省略）")
+    ap.add_argument("--data-prefix", default=df("data_prefix", "train"))
+    ap.add_argument("--seq-len", type=int, default=df("seq_len", 512))
+    ap.add_argument("--micro-batch", type=int, default=df("micro_batch", 4))
+    ap.add_argument("--grad-accum", type=int, default=df("grad_accum", 16))
+    ap.add_argument("--max-steps", type=int, default=df("max_steps", 1000))
+    ap.add_argument("--lr", type=float, default=df("lr", 3e-4))
+    ap.add_argument("--min-lr-ratio", type=float, default=df("min_lr_ratio", 0.1))
+    ap.add_argument("--weight-decay", type=float, default=df("weight_decay", 0.1))
+    ap.add_argument("--beta1", type=float, default=df("beta1", 0.9))
+    ap.add_argument("--beta2", type=float, default=df("beta2", 0.95))
+    ap.add_argument("--grad-clip", type=float, default=df("grad_clip", 1.0))
+    ap.add_argument("--warmup-steps", type=int, default=df("warmup_steps", 100))
+    ap.add_argument("--lr-schedule", default=df("lr_schedule", "cosine"),
+                    choices=["cosine", "wsd", "constant"])
+    ap.add_argument("--eval-interval", type=int, default=df("eval_interval", 100))
+    ap.add_argument("--eval-steps", type=int, default=df("eval_steps", 20))
+    ap.add_argument("--log-interval", type=int, default=df("log_interval", 10))
+    ap.add_argument("--save-interval", type=int, default=df("save_interval", 500))
+    ap.add_argument("--vocab-size", type=int, default=df("vocab_size", 32000))
     ap.add_argument("--preset", default="0.1b", choices=["tiny", "small", "0.1b"])
-    ap.add_argument("--dtype", default="bf16", choices=["bf16", "fp16", "fp32"])
-    ap.add_argument("--no-checkpointing", action="store_true")
-    ap.add_argument("--compile", action="store_true")
-    ap.add_argument("--out-dir", default="experiments/checkpoints")
-    ap.add_argument("--run-name", default="pretrain")
-    ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--eval-interval", type=int, default=100)
+    ap.add_argument("--dtype", default=df("dtype", "bf16"),
+                    choices=["bf16", "fp16", "fp32"])
+    ap.add_argument("--device", default=df("device", "cuda"),
+                    choices=["cuda", "cpu"])
+    ap.add_argument("--no-checkpointing", action="store_true",
+                    default=df("no_checkpointing", False))
+    ap.add_argument("--compile", action="store_true", default=df("compile", False))
+    ap.add_argument("--out-dir", default=df("out_dir", "experiments/checkpoints"))
+    ap.add_argument("--run-name", default=df("run_name", "pretrain"))
+    ap.add_argument("--seed", type=int, default=df("seed", 42))
     ap.add_argument("--resume-from", default="",
                     help="从 checkpoint 继续训练（只恢复模型权重）")
     ap.add_argument("--dry-run", action="store_true",
@@ -758,18 +858,11 @@ def main() -> int:
                     help="JSON 配置文件（命令行显式传入的参数优先于它）")
     args = ap.parse_args()
 
-    # ---- 配置文件：用它的值填补未在命令行显式给出的参数
-    cfg_file: dict = {}
-    if args.config:
-        from config import load_config, validate_pretrain_config
-
-        cfg_file = load_config(args.config)
-        problems = validate_pretrain_config(cfg_file)
-        if problems:
-            print("[配置校验] 发现语义问题：")
-            for p in problems:
-                print(f"  - {p}")
-            raise SystemExit("拒绝启动：请先修正上述配置")
+    if cfg_file:
+        # 显式打印「配置生效了几项」：否则「配置没生效」与「配置生效了」
+        # 在输出上无法区分，而这一点正是本次修的问题。
+        print(f"[配置] {args.config}：{len(defaults)} 项作为默认值生效，"
+              f"命令行显式参数优先")
 
     from model.transformer import CONFIG_PRESETS, ModelConfig
 
@@ -787,16 +880,27 @@ def main() -> int:
         seq_len=args.seq_len,
         micro_batch_size=args.micro_batch,
         grad_accum_steps=args.grad_accum,
-        max_steps=20 if args.dry_run else args.max_steps,
         lr=args.lr,
+        min_lr_ratio=args.min_lr_ratio,
+        weight_decay=args.weight_decay,
+        beta1=args.beta1,
+        beta2=args.beta2,
+        grad_clip=args.grad_clip,
+        warmup_steps=args.warmup_steps,
+        lr_schedule=args.lr_schedule,
+        max_steps=20 if args.dry_run else args.max_steps,
         dtype=args.dtype,
         grad_checkpointing=not args.no_checkpointing,
         compile_model=args.compile,
+        eval_interval=args.eval_interval,
+        eval_steps=args.eval_steps,
+        log_interval=args.log_interval,
+        save_interval=args.save_interval,
+        device=args.device,
         out_dir=args.out_dir,
         resume_from=args.resume_from,
         run_name=args.run_name,
         seed=args.seed,
-        eval_interval=args.eval_interval,
     )
 
     result = train(cfg)

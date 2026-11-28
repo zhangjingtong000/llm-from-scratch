@@ -145,12 +145,15 @@ def cmd_info(rest: list[str]) -> int:
     models = {
         "n_checkpoints": len(ckpts),
         "total_mb": round(sum(p.stat().st_size for p in ckpts) / 1e6, 1),
-        "named": {},
+        # 列出**实际存在**的 checkpoint，而不是写死几个名字。
+        # 硬编码开发期文件名有两个问题：换一次实验就过时；而且那些名字属于
+        # 内部命名语境，对应的产物并不随仓库发布，写死等于指向不存在的东西。
+        "named": {
+            p.stem: round(p.stat().st_size / 1e6, 1)
+            for p in sorted(ckpts, key=lambda p: p.stat().st_size,
+                            reverse=True)[:8]
+        },
     }
-    for name in ("0.1b-official-final", "vb32k", "scale-s30m"):
-        p = ckpt_dir / f"{name}.pt"
-        if p.exists():
-            models["named"][name] = round(p.stat().st_size / 1e6, 1)
 
     # ---- 实验记录
     try:
@@ -276,26 +279,25 @@ HANDLERS = {
 }
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
-        prog="python -m src.cli",
-        description="项目统一命令行入口",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=(
-            "示例：\n"
-            "  llm info\n"
-            "  llm train --config configs/pretrain_0.1b.json\n"
-            "  llm serve --checkpoint runs/demo/tiny_min.pt\n"
-            "  llm audit                       # 静默失效注入：检出率 / 假警报率\n"
-            "  llm agent --tasks 2             # dry-run：打印可验证任务套件\n"
-            "  llm scaling --demo              # 校准拟合器（合成数据）\n"
-            "  llm records --report summary\n"
-        ),
-    )
-    ap.add_argument("command", nargs="?", help="子命令；省略则列出全部")
-    ap.add_argument("rest", nargs=argparse.REMAINDER,
-                    help="透传给子命令的参数")
-    return ap
+# 示例：每条都经过实际执行验证（`llm train --config ...` 以前会因为
+# `--data-dir` 是 required 而直接退出码 2，现在配置文件里的 data_dir 会
+# 作为默认值生效，所以 `--config` 的用法成立；不带 config 时用仓库自带的
+# data/demo 跑两步 CPU 训练，是真正不依赖任何外部产物的一条）。
+EXAMPLES: list[str] = [
+    "llm info                                  # 项目体检",
+    "llm audit                                 # 静默失效注入：检出率 / 假警报率",
+    "llm agent --tasks 2                       # dry-run：打印可验证任务套件",
+    "llm scaling --demo                        # 校准拟合器（合成数据）",
+    "llm records --report summary              # 实验库汇总",
+    "llm train --data-dir data/demo --preset tiny \\",
+    "    --vocab-size 512 --seq-len 64 --max-steps 2 --device cpu",
+    "",
+    "用 --config 时，配置里的训练超参作为默认值生效，",
+    "命令行显式给出的同名参数仍然优先：",
+    "llm train --config configs/pretrain_0.1b.json --data-dir <tokenized 目录>",
+    "（configs/ 里的 data_dir 指向开发期语料，未随仓库发布；",
+    "  完整三步见 README「快速开始」）",
+]
 
 
 def print_catalog() -> None:
@@ -321,6 +323,9 @@ def print_catalog() -> None:
     print("用法： llm <子命令> [参数...]")
     print("帮助： llm <子命令> --help")
     print("说明： 只列出确实随仓库发布、能直接跑的子命令。")
+    print("\n[示例]")
+    for line in EXAMPLES:
+        print(f"  {line}" if line else "")
     print("=" * 78)
 
 

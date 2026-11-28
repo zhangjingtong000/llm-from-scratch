@@ -1,5 +1,6 @@
 {
   "_comment": "0.1B 正式预训练配置。数值来自 experiments/checkpoints/0.1b-official_result.json，是实际跑过的配置，不是设想值。",
+  "_paths_note": "下面三个路径指向**开发期产物，未随仓库发布**：tokenizer=experiments/tokenizers/vocab-32k.json、data_dir=data/tokenized、data_prefix=cc-v1-32k。它们现在会真正生效（pretrain.py 把配置回填成 argparse 默认值），因此直接跑会报「找不到 .bin」。先自备语料：tools/prepare_corpus.py 可以把纯文本造成为 data/tokenized/cc-v1-32k_*.bin；或先跑 README「快速开始」用 data/demo 冒烟。",
   "run_name": "0.1b-official",
   "model": {
     "vocab_size": 32000,

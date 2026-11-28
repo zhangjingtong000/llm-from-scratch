@@ -33,7 +33,13 @@ kernel = [
 ]
 data = [
     "datasets==5.0.1",
-    "requests==2.32.5",
+]
+# `scipy` 只在 src/run_capability_curve.py 的配对检验里**条件导入**：
+# 装了才算 Wilcoxon p 值，没装就只报 delta 与 CI（p 值为 nan），
+# 功能降级而不是崩溃。因此它不能进 dependencies（那会让所有读者白装一个
+# 只在一次性实验脚本里用到的包），单独做成可选 extra。
+stats = [
+    "scipy==1.17.1",
 ]
 viz = [
     "matplotlib==3.10.8",
@@ -46,7 +52,7 @@ dev = [
 # 元包：一次装齐常用组合
 all = [
     "datasets==5.0.1",
-    "requests==2.32.5",
+    "scipy==1.17.1",
     "matplotlib==3.10.8",
     "pytest==9.0.2",
 ]

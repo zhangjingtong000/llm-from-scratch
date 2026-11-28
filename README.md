@@ -4,15 +4,35 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%20%7C%203.13-blue.svg)](pyproject.toml)
 
+## TL;DR
+
+- **是什么**：从零实现 LLM 全栈——byte-level BPE、LLaMA 风格 Transformer（MHA/GQA/MQA/MLA、MoE、MTP）、**手写的 Triton FlashAttention 前后向**、预训练 + SFT/DPO/RLVR/GRPO、纯标准库推理服务。
+- **不依赖什么**：不用 `transformers`，不用 `tokenizers`；核心运行期 import 只有 `torch` / `numpy` / `regex`。
+- **怎么跑**：`pip install -r requirements.txt && pip install -e .`，然后 `llm` 列出全部命令；三步冒烟（造数据 → 训 20 步 → 评测）见[快速开始](#快速开始)。
+- **验证过什么**：0.1B / 81.3M token 在单张 8GB RTX 4060 上训完，eval loss 5.93 → 3.63；公开版 **365 个测试全过**。
+- **注意**：仓库**不含预训练权重**；`configs/` 里是开发期**真实跑过**的配置，指向的语料/tokenizer 未随仓库发布，需自备。
+
+## 目录
+
+- [三个技术判断](#三个技术判断)
+- [支持的变体](#支持的变体)
+- [预训练实测](#预训练实测01b单卡-rtx-4060-laptop-8gb)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [仓库里还有什么](#仓库里还有什么)
+- [测试](#测试)（跑全量需要 triton）
+- [已知限制](#已知限制)
+
 从零实现一个 Transformer 语言模型：byte-level BPE 分词器、LLaMA 风格架构、手写 Triton
 FlashAttention（`src/kernels/attention.py` 里 5 个 `@triton.jit` kernel：naive / tiled /
 FA2 三种前向，加两个反向 kernel；模型侧在 `Attention.forward` 里按序列长度切分支，
 `seq_len >= triton_min_seq_len`（默认 1024）时走 tiled kernel，否则走手写的 PyTorch
 路径）、预训练与后训练循环、一个纯标准库的推理服务，以及一套把「验证有效吗」变成
-数字的注入实验。不依赖 `transformers`，也不依赖 `tokenizers`——运行期 import 只有
-`torch` / `numpy` / `regex` / `datasets` / `triton` / `scipy`。
+数字的注入实验。不依赖 `transformers`，也不依赖 `tokenizers`——核心运行期 import
+只有 `torch` / `numpy` / `regex`。`datasets`（数据下载）、`triton`（kernel）、
+`scipy`（配对检验的 p 值）都是**可选**依赖，不装也能跑，只是对应能力降级。
 
-`src/` 21,135 行 / 40 个 Python 文件，`tests/` 9,300 行 / 35 个文件（`wc -l` 口径）。
+`src/` 21,172 行 / 40 个 Python 文件，`tests/` 9,380 行 / 36 个文件（`wc -l` 口径）。
 
 ![架构图](docs/architecture.png)
 
@@ -111,6 +131,25 @@ pip install "triton-windows==3.2.0.post21" --no-deps
 
 不装 Triton 也能跑：`Attention.forward` 会自动退回手写 PyTorch 路径（数值等价，
 只是没有 kernel 的显存/速度优势），模型本身在 CPU 上也能前向。
+
+### 可选依赖（extras）
+
+`pyproject.toml` 里除了核心依赖，其余能力都做成了 extra，按需安装：
+
+| extra | 内容 | 不装时 |
+| --- | --- | --- |
+| `kernel` | `triton-windows`（仅 Windows；Linux/macOS 用 `pip install triton==3.2.0`） | Triton kernel 路径不可用，退回 PyTorch |
+| `data` | `datasets` | `llm fetch`（下载原始语料）不可用 |
+| `stats` | `scipy` | `run_capability_curve.py` 的配对检验只报 delta 与 CI，p 值报 `nan` |
+| `viz` | `matplotlib` | `tools/plot_runs.py` / `plot_architecture.py` 不可用 |
+| `dev` | `pytest` / `ruff` / `mypy` | 跑不了测试与静态检查 |
+
+```bash
+pip install -e ".[stats]"        # 例如只想补上配对检验的 p 值
+```
+
+`requests` **不在**任何依赖清单里：全仓没有 `import requests`（HTTP 服务用标准库
+`http.server`，数据下载走 `datasets`）。声明了却不用会让读者多装一个包。
 
 ### Windows 上中文输出乱码
 
@@ -214,7 +253,7 @@ log-likelihood 并与其他候选比，结果对照 GPT-2（124M）为 **7.33% v
 
 | 模块 | 行数 | 做什么 | 入口 |
 | --- | --- | --- | --- |
-| `src/cli.py` | 350 | 统一命令行入口，12 个子命令 | `llm` |
+| `src/cli.py` | 323 | 统一命令行入口，12 个子命令 | `llm` |
 | `src/serve.py` | 295 | 纯标准库 `http.server` 的推理服务，不依赖 flask/fastapi | `llm serve` |
 | `src/inference/spec_decode.py` | 672 | 推测解码：MTP 深度当自草稿，不需要单独训小模型 | `tests/test_spec_decode.py` |
 | `src/posttrain/sft.py` | 1,252 | 监督微调 | `llm sft` |
@@ -274,9 +313,20 @@ llm scaling --points runs/scaling_points.json --compute-budget 1e19
 python -m pytest -q
 ```
 
-本公开版**实测 357 tests / 0 failed / 0 error**（Python 3.13 + pytest，约 160 秒；
-Triton / CUDA 用例在没有 GPU 或 triton 的环境里自动 skip）。CI 在
-Python 3.11 与 3.13 上各跑一遍（见 `.github/workflows/ci.yml`）。
+**跑全量测试需要 triton**（见上面「安装」第 3 步）。不装 triton 时
+`tests/test_attention_kernels.py`（9 条）与 `tests/test_triton_env.py`（3 条）
+会被 **skipped**——两个文件都在**导入 `kernels.attention` 之前**用
+`pytest.importorskip("triton")` 跳过，所以不会在收集阶段崩掉整个套件；
+同样这两个文件在没有 CUDA 时也会 skip（有 triton 但只有 CPU 版 torch 的情况）。
+
+> 这条以前是错的：最初两个文件在模块顶层直接 `import triton`，缺 triton 的机器
+> 在 **collection 阶段**直接 `ModuleNotFoundError`，CI 两个 job 全红。现在的跳过
+> 显式且可见（`pytest -q` 报 `2 skipped`，`-rs` 给出原因）。
+
+本公开版在本机（Python 3.13 + triton 3.2.0 + RTX 4060）实测
+**365 tests / 0 failed / 0 error**。CI 在 Python 3.11 与 3.13 上各跑一遍
+（`.github/workflows/ci.yml`）——CI runner 上没有 triton，那两个文件在 CI 上是
+skip，其余用例必须全过。
 
 ### 被跳过的测试会明确打印出来
 
@@ -314,11 +364,17 @@ Python 3.11 与 3.13 上各跑一遍（见 `.github/workflows/ci.yml`）。
 `test_mtp*.py`、`test_dedup.py`（11）、`test_clean.py`（15）、
 `test_gates_round2_backfill.py`（54）。
 
-公开版补齐了此前没有直接单测的六个模块：`test_config.py`（14，覆盖覆盖项拒绝、
-配置指纹、语义校验）、`test_pretrain.py`（9，学习率三种调度 + 优化器参数分组）、
-`test_checkpoint.py`（8，保存/加载往返、RNG 状态、词表不一致必须报错）、
+公开版补齐了此前没有直接单测的**八个**模块：`test_config.py`（14，覆盖覆盖项拒绝、
+配置指纹、语义校验）、`test_pretrain.py`（11，学习率三种调度 + 优化器参数分组 +
+`--config` 回填映射）、`test_checkpoint.py`（8，保存/加载往返、RNG 状态、词表不一致必须报错）、
 `test_parallel.py`（9，ZeRO 四个 stage 的分片账）、`test_experiment.py`（10，
-实验库读写与 tag 过滤）、`test_serve.py`（7，真实 HTTP 端口上的路由与状态码）。
+实验库读写与 tag 过滤）、`test_serve.py`（7，真实 HTTP 端口上的路由与状态码）、
+`test_posttrain_objectives.py`（6，DPO 的 log-prob 错位对齐 / 空 mask，GRPO 的组内
+优势与 clipped 损失 + k3 KL 在 π_θ=π_ref 时为 0）。
+
+后训练那两个模块此前是**零直接测试**：README 把它们列为核心能力，但损失函数写错
+（错位一格、mask 对不齐、优势没标准化）不会让训练崩，只会让偏好学错——典型的
+静默失效。新测试只断言不变量（形状、有限性、与手算对照），不启动训练。
 
 写这些测试时抓到两个真 bug，已一并修掉：
 

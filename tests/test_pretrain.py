@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from train.pretrain import (  # noqa: E402
     TrainConfig,
+    _config_arg_defaults,
     configure_optimizer,
     get_lr,
 )
@@ -106,3 +107,44 @@ def test_frozen_params_are_excluded():
     opt = configure_optimizer(model, TrainConfig())
     counted = sum(len(g["params"]) for g in opt.param_groups)
     assert counted == sum(1 for p in model.parameters() if p.requires_grad)
+
+
+# ---------------------------------------------------------------- 配置回填
+def test_config_defaults_map_train_fields_to_argparse_dests():
+    """`--config` 的训练超参必须真正成为 argparse 默认值。
+
+    回归背景：`main()` 曾经只取 `cfg_file["model"]`，于是配置里的
+    `data_dir` / `data_prefix` / `seq_len` / `max_steps` / `lr` 全部被丢弃，
+    而命令行看起来「接受」了 `--config`。这种不生效不会报错，只会让实际
+    训练参数与记录的配置不一致。
+    """
+    cfg = {
+        "data_dir": "data/tokenized",
+        "data_prefix": "cc-v1-32k",
+        "seq_len": 512,
+        "micro_batch_size": 4,
+        "grad_accum_steps": 8,
+        "max_steps": 4961,
+        "lr": 3e-4,
+        "model": {"vocab_size": 32000},
+        "grad_checkpointing": True,
+        "compile_model": False,
+    }
+    d = _config_arg_defaults(cfg)
+    assert d["data_dir"] == "data/tokenized"
+    assert d["data_prefix"] == "cc-v1-32k"
+    assert d["seq_len"] == 512
+    assert d["micro_batch"] == 4          # 字段名与参数名不同，必须显式映射
+    assert d["grad_accum"] == 8
+    assert d["max_steps"] == 4961
+    assert d["lr"] == pytest.approx(3e-4)
+    assert d["vocab_size"] == 32000       # 来自 model 子对象
+    # 布尔项语义相反：grad_checkpointing=True ⇔ --no-checkpointing 默认 False
+    assert d["no_checkpointing"] is False
+    assert d["compile"] is False
+
+
+def test_config_defaults_do_not_invent_unknown_fields():
+    """配置里的未知键不会变成命令行参数（否则拼错也是静默生效）。"""
+    d = _config_arg_defaults({"data_dir": "x", "typo_field": 1})
+    assert set(d) == {"data_dir"}

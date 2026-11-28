@@ -96,9 +96,14 @@ class TokenDataset:
     初版实现用"随机起点 + 固定长度"采样，这会产生一个微妙的问题：
     相邻样本高度重叠（起点只差几个 token），导致同一批数据被反复看到。
 
-    当前实现使用**互不重叠的等长块**作为样本池，
-    每个 epoch 内不重复；epoch 之间重新打乱块顺序。
-    这更接近真实验练的数据使用方式。
+    当前实现把数据切成**互不重叠的等长块**作为块池，然后每步从块池里
+    **有放回地**随机抽样（`rng.integers`）。
+
+    **注意措辞**：块本身不重叠，但抽样是**有放回**的——同一个 epoch 内
+    同一块可能被取到多次，跨 epoch 更不用说。这不是「每个 epoch 只过一次」
+    的严格遍历，与小数据集搭配时会放大重复：`configs/pretrain_0.1b_300m.json`
+    记的实际后果是「每块被看 7.39 遍」，那时 CE 下降主要来自记忆而非泛化。
+    要严格遍历一遍，需要另外实现不带放回的 epoch 迭代器（当前没有）。
     """
 
     def __init__(
@@ -167,7 +172,8 @@ class TokenDataset:
         if rng is None:
             rng = np.random.default_rng()
 
-        # 随机选互不重叠的块
+        # 从块池里**有放回**随机抽样：同一个 batch 内可能重复，
+        # 跨 step 也会重复。块边界不重叠，不代表抽样不重复。
         chunk_ids = rng.integers(0, self.n_chunks, size=batch_size)
 
         xs = np.empty((batch_size, self.seq_len), dtype=np.int64)

@@ -37,13 +37,29 @@ regex==2026.5.9
 # 不装也能跑：`Attention.forward` 会自动退回手写 PyTorch 路径。
 
 # ---------------------------------------------------------------- 数据获取（可选）
-# 仅 src/data/fetch.py 用到；语料已在 data/ 下，重跑管线才需要
+# 仅 src/data/fetch.py 用到（`pip install -e ".[data]"` 等价）。
+#
+# 注意：仓库**不含** `data/tokenized/` 这类训练语料，`configs/` 里的
+# `data_dir` / `data_prefix` 指向的是开发期产物。要重跑管线得自己准备语料
+# （`tools/prepare_corpus.py` 可以从一个纯文本/jsonl 文件造出分片），
+# 或者直接用仓库自带的 `data/demo/` 跑冒烟。
 datasets==5.0.1
-requests==2.32.5
+# 注：`requests` 曾被列在这里，但全仓没有任何 `import requests`
+# （HTTP 服务是标准库 http.server；数据下载走 datasets）。
+# 声明了却不用，会让读者多装一个包，也会掩盖真正的缺失依赖——已删除。
 
 # ---------------------------------------------------------------- 可视化（可选）
 # 画 loss 曲线与 scaling 拟合图（tools/plot_runs.py）需要
 matplotlib==3.10.8
 
+# ---------------------------------------------------------------- 统计（可选）
+# 仅 src/run_capability_curve.py 的配对检验**条件导入**：
+# 装了才算 Wilcoxon p 值，没装时 p 报 nan、delta 与 CI 照常输出。
+# 因此不属核心依赖，`pip install -e ".[stats]"` 可单独装。
+# scipy==1.17.1
+
 # ---------------------------------------------------------------- 测试
 pytest==9.0.2
+# 跑全量测试还需要 triton（见上面「Triton kernel」一节）：
+# tests/test_attention_kernels.py 与 tests/test_triton_env.py 整模块依赖它。
+# 缺 triton 时这两个文件会被**跳过**（pytest.importorskip），不会崩。

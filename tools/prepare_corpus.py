@@ -211,7 +211,9 @@ def verify(dataset_dir: Path, prefix: str, seq_len: int) -> None:
         raise SystemExit(f"自检失败：batch 形状 {tuple(x.shape)} != (2, {seq_len})")
     if not bool((y[:, :-1] == x[:, 1:]).all()):
         raise SystemExit("自检失败：y 不是 x 右移一位的目标")
-    print(f"[自检] TokenDataset 可读：{len(ds):,} 个不重叠块, "
+    # 措辞要和实现一致：块边界不重叠，但 get_batch 是**有放回**抽样，
+    # 所以不能说「每个 epoch 只过一次」。
+    print(f"[自检] TokenDataset 可读：{len(ds):,} 个等长块（有放回采样）, "
           f"{ds.total_tokens:,} token, batch={tuple(x.shape)}, "
           f"样本 token 前 8 个 {x[0, :8].tolist()}")
 

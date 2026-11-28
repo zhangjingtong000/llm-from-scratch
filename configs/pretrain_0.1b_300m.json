@@ -1,5 +1,6 @@
 {
   "_comment": "0.1B 训练到 300M token 的配置，这是「把 token 预算提到 300M」那一组实验的配置。把 token 预算从 81.3M 提到 300M，检验能力门槛是否随预算移动。",
+  "_paths_note": "tokenizer=experiments/tokenizers/vocab-32k.json 与 data_dir=data/tokenized（prefix=cc-v2-32k）均为**开发期产物，未随仓库发布**。它们会作为默认值真正生效，所以直接跑会报找不到 .bin；cc-v2-32k 需由数据管线（fetch/clean/dedup）自己产出，或用 tools/prepare_corpus.py 造分片。",
   "_purpose": "补一条 0 → 300M 的 CE-vs-tokens 曲线（每 500 步存档，共 36 个检查点）。此前最长的点是 81.3M，仅为 Chinchilla 最优的 3.7%，这是本项目最大的混淆因素。",
   "_baseline": "experiments/checkpoints/0.1b-official-final.pt（同架构、同数据、81.3M token）",
   "_caveat_data": "本配置必须配 cc-v2-32k 数据集。原因：cc-v1-32k 只有 40,632,320 token（uint16，77.5 MB），而 TokenDataset 用 rng.integers 有放回抽块，18310 步 × 32 块 = 585,920 次抽取会让每块被看 7.39 遍（官方 81.3M 那轮已经是 2.00 遍）——那时 CE 下降主要来自记忆而不是泛化。cc-v2-32k 由数据管线（fetch/clean/dedup 三步）产出：cc-v1（21,838 篇）+ cc-v2-ext（cc-wet-raw.jsonl 第 60000 篇起的 197,480 篇）+ fineweb-edu-clean（20,000 篇），预计约 200M token，重复率降到约 1.5 遍。",

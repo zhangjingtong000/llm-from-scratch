@@ -1,5 +1,6 @@
 {
   "_comment": "0.1B + MTP 深度 2 的正式训练配置。除 model.n_mtp_depths / mtp_loss_weight 外，与 pretrain_0.1b.json 逐字段相同——这是配对对照的前提。",
+  "_paths_note": "tokenizer=experiments/tokenizers/vocab-32k.json 与 data_dir=data/tokenized（prefix=cc-v1-32k）均为**开发期产物，未随仓库发布**。它们会作为默认值真正生效，所以直接跑会报找不到 .bin；先自备语料（tools/prepare_corpus.py）或用 README「快速开始」的 data/demo 冒烟。",
   "_purpose": "闭合两个缺口：(1) 0.1B 上的真实 α（此前所有 MTP checkpoint 都因训练量不足而塌缩，α 测的是塌缩程度）；(2) MTP 训练代价首次在 0.1B 同配置下测出（此前代价测在 d=192/4层，收益测在 0.1B，两账不可比）。",
   "_baseline": "experiments/checkpoints/0.1b-official-final.pt（同配置、无 MTP、81.3M token）",
   "run_name": "0.1b-mtp-81m",
