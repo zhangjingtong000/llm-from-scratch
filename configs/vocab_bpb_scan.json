@@ -1,6 +1,5 @@
 {
   "_comment": "跨词表 bpb 受控对照。唯一自变量是 vocab_size，主干与 token 预算固定。",
-  "_reference": "scripts/run_vocab_bpb_experiment.py",
   "vocabs": [8000, 16000, 32000, 50000],
   "d_model": 192,
   "n_layers": 4,
@@ -24,7 +23,7 @@
   "eval_corpus_contaminated": "data/cleaned/test-cc-v1.jsonl",
   "eval_corpus_holdout": "data/cleaned/eval-holdout.jsonl",
   "_design_notes": [
-    "四档词表已由 scripts/check_tokenizer_prefix.py 验证为严格前缀关系（同一棵合并树的不同深度）",
+    "四档词表已验证为严格前缀关系（同一棵合并树的不同深度，见 tests/test_bpe.py 的前缀测试）",
     "每个模型只用**自己训练时的 tokenizer** 评估——错配会造成 bpb 虚高 39.1%、ppl 虚高 69.5% 且不报错（SF-21）",
     "train_docs=17500 是为了让最小的 50k 词表也能产出 ≥30M token；token 不足时 TokenDataset 的有放回采样会静默重复训练",
     "test-cc-v1.jsonl 与训练集来源重叠（7.10% 逐字重复），只用于**横向比较**；绝对 bpb 必须用 eval-holdout.jsonl 重测"

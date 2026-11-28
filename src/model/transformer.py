@@ -134,7 +134,6 @@ class ModelConfig:
     # 模块反复套用，于是"训练见过的"与"推理要做的"更接近。
     #
     # 来源：Raschka, *LLM Architecture Gallery — MTP*（2026），
-    # 见 `reports/2026现状核对_MTP_QKNorm_MoE.md` §1.3。
     #
     # **默认 False** = 本项目此前的行为（每个深度独立），
     # 这样开关一开一关就能做对照，不改变已有结果。
@@ -270,8 +269,25 @@ class ModelConfig:
     #
     # 默认保持 "fp32" 是为了让新实验与项目已发表的数字**可比**——
     # 改默认值本身不会报错，但会让跨实验的 loss 对照悄悄失去意义。
-    # 两种模式的实测差异见 `scripts/bench_residual_dtype.py`。
+    # 两种模式的实测差异由开发期的基准脚本测得（未随仓库提供）。
     residual_dtype: str = "fp32"
+
+    # ---- Triton FlashAttention 的接入开关与阈值
+    #
+    # ## 这不是「留个接口」，是训练时真的会走 kernel
+    #
+    # `src/kernels/attention.py` 里的 tiled kernel（含完整的 dQ/dK/dV 反向）
+    # 通过 `triton_attention` 这个 autograd.Function 暴露，`Attention.forward`
+    # 在满足条件时调用它；否则走下面手写的 PyTorch 路径。两条路径**语义相同**
+    # （都是 causal 多头注意力，GQA 由 kernel 内按 `q_head // G` 索引实现），
+    # 因此消融实验只改「走哪条实现」这一个变量。
+    #
+    # 阈值默认 1024：短序列上 kernel 启动 / autotune 的固定开销反而更大，
+    # 这是「短序列走 PyTorch、长序列走 Triton」的实测依据，不是随手取的数。
+    # 关掉 `use_triton_attention` 或把阈值调到很大，就退回纯 PyTorch 路径，
+    # 可用于两条路径的数值/性能对照（见 tests/test_triton_attention_wiring.py）。
+    use_triton_attention: bool = True
+    triton_min_seq_len: int = 1024
 
     # ---- 内部标记：记录用户是否显式指定了这些派生字段。
     # 用于在修改配置后重新调用 __post_init__ 时正确重算默认值
@@ -749,6 +765,43 @@ class ALiBi(nn.Module):
 
 
 # ================================================================ 注意力
+
+# Triton kernel 的惰性导入。
+#
+# 为什么不在模块顶层 import：`src/kernels/attention.py` 顶层就 import triton，
+# 而 triton 在 Windows 上要单独装（见 README「前置要求」）。若这里硬 import，
+# 没有 triton 的机器连 `import model.transformer` 都会失败 —— 模型本身
+# （短序列路径、CPU 前向、所有纯 PyTorch 测试）本来完全不需要它。
+# 因此这里按需加载，并把「不可用」缓存下来，避免每次 forward 重复尝试。
+_TRITON_ATTENTION = None
+_TRITON_ATTENTION_UNAVAILABLE = False
+
+
+def _triton_attention_fn():
+    """返回 `triton_attention`（BSHD 布局、带反向），不可用时返回 None。"""
+    global _TRITON_ATTENTION, _TRITON_ATTENTION_UNAVAILABLE
+    if _TRITON_ATTENTION is not None:
+        return _TRITON_ATTENTION
+    if _TRITON_ATTENTION_UNAVAILABLE:
+        return None
+    try:
+        # 仓库内有两种导入风格：`python -m src.cli` 与测试通过 sys.path
+        # 把 src/ 放进路径后 import `kernels.attention`；安装成包后
+        # 则是 `src.kernels.attention`。两种都试，都不行就回退。
+        from kernels.attention import triton_attention as _impl
+    except ImportError:
+        try:
+            from src.kernels.attention import triton_attention as _impl
+        except Exception:  # noqa: BLE001
+            _TRITON_ATTENTION_UNAVAILABLE = True
+            return None
+    except Exception:  # noqa: BLE001
+        _TRITON_ATTENTION_UNAVAILABLE = True
+        return None
+    _TRITON_ATTENTION = _impl
+    return _impl
+
+
 class Attention(nn.Module):
     """多头自注意力（支持 MHA / GQA / MQA）。
 
@@ -789,6 +842,43 @@ class Attention(nn.Module):
         self.collect_stats = False
         self.last_logit_absmax: float = 0.0
         self.last_entropy_norm: float = 1.0
+        # 上一次 forward 走的是哪条实现。测试用它来断言「分支确实被走到」，
+        # 人也可以直接读 —— 否则「长序列走 Triton」无法自证。
+        self.last_used_triton: bool = False
+
+    def _should_use_triton(
+        self,
+        seq_len: int,
+        total_len: int,
+        q: torch.Tensor,
+        alibi_bias: torch.Tensor | None,
+        kv_cache: tuple | None,
+    ) -> bool:
+        """是否应该走 Triton kernel（见 ModelConfig.use_triton_attention）。
+
+        条件刻意收窄：kernel 不支持的东西一律回退，而不是硬塞进去。
+        回退是**静默但正确**的（数值路径本来就等价），且可用
+        `last_used_triton` 观测到。
+        """
+        if not self.cfg.use_triton_attention:
+            return False
+        if seq_len < self.cfg.triton_min_seq_len:
+            return False
+        # kernel 的 causal 掩码按 q/k 等长实现；有历史缓存时 total_len > seq_len，
+        # 这条路径（增量解码 / 带缓存的整段重算）交给 PyTorch。
+        if kv_cache is not None or total_len != seq_len:
+            return False
+        # kernel 没有 dropout、ALiBi，也不产出注意力统计。
+        if self.collect_stats or alibi_bias is not None:
+            return False
+        if self.training and self.dropout > 0:
+            return False
+        # kernel 只支持 CUDA 上的 fp16/bf16/fp32。
+        if not q.is_cuda or q.dtype not in (
+            torch.float16, torch.bfloat16, torch.float32
+        ):
+            return False
+        return _triton_attention_fn() is not None
 
     def forward(
         self,
@@ -835,6 +925,31 @@ class Attention(nn.Module):
             new_cache = (k, v)
 
         total_len = k.shape[2]
+
+        # ---- 长序列：走 Triton FlashAttention（同一算子的另一种实现）
+        #
+        # kernel 吃 BSHD 布局、自己处理 GQA，因此这里**不做** repeat_interleave
+        # （省掉一份 G 倍的头复制）；输出转回 (b, s, h*d) 交给 o_proj。
+        # 反向由 `TritonAttentionFunction` 接管，梯度天然进 autograd 图。
+        # 走哪条路径记在 `last_used_triton` 上，供测试与诊断读取。
+        self.last_used_triton = self._should_use_triton(
+            seq_len, total_len, q, alibi_bias, kv_cache
+        )
+        if self.last_used_triton:
+            fn = _triton_attention_fn()
+            assert fn is not None      # _should_use_triton 已保证可用
+            out = fn(
+                q.transpose(1, 2).contiguous(),
+                k.transpose(1, 2).contiguous(),
+                v.transpose(1, 2).contiguous(),
+                causal=True,
+            )
+            # kernel 的输出已经是 BSHD；**不能**再 transpose 一次——
+            # 那会把 (b, h, s, d) 展平成 (b, s, h*d)，形状照样合法、
+            # 不报错，但 token 与 head 的对应关系全错（实测输出差异 0.75，
+            # 而这正是「不报错的语义 bug」的典型形态）。
+            out = out.contiguous().view(b, seq_len, -1)
+            return self.o_proj(out), new_cache
 
         # GQA/MQA：把 kv 头重复到与 q 头数一致
         if self.n_rep > 1:
@@ -2233,7 +2348,7 @@ class Transformer(nn.Module):
         历史上的实例：``SFTDataset.get_batch`` 与 ``train_rlvr`` 都漏掉了移位，
         使 ``sft-decladd.pt`` 的未右移损失降到 0.000001、
         「复制输入」比例达 100%，而推理时输出退化为同一 token 的无限重复。
-        诊断脚本见 ``scripts/verify_target_shift_bug.py``，
+        诊断用开发期的一次性脚本（未随仓库提供），
         回归测试见 ``tests/test_target_shift.py``。
 
         正确做法参见 ``TokenDataset.get_batch``：

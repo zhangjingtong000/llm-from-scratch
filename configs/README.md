@@ -12,8 +12,11 @@
 
 | 文件 | 对应实验 | 结果出处 |
 | --- | --- | --- |
-| `pretrain_0.1b.json` | 0.1B 正式预训练 | `experiments/checkpoints/0.1b-official_result.json` |
-| `vocab_bpb_scan.json` | 跨词表 bpb 受控对照 | `experiments/vocab_bpb.json` |
+| `pretrain_0.1b.json` | 0.1B 正式预训练 | `experiments/checkpoints/` 下的运行产物 |
+| `vocab_bpb_scan.json` | 跨词表 bpb 受控对照 | `experiments/` 下的运行产物 |
+
+`experiments/` 是运行产物目录，不随仓库发布（见 README「前置要求」）：
+配置文件本身可以独立复跑，但复跑结果不会与开发期的产物逐位相同。
 
 ## 用法
 
@@ -39,5 +42,5 @@ python -m src.train.pretrain --config configs/pretrain_0.1b.json
 | `seq_len ≤ max_seq_len` | 位置编码外推，指标变差但无异常（SF-04 的同类） |
 | token 预算与批配置相符 | 各变体实际训练量不同，破坏「等算力」这一受控条件 |
 
-这三条都不是"防手滑"，而是**防静默失效**——它们各自对应登记册里的一条真实案例
-（见 `reports/静默失效登记册.md`）。
+这三条都不是"防手滑"，而是**防静默失效**——它们各自对应开发期登记过的一类
+真实案例（登记册未随仓库公开，触发条件与后果都写在对应代码的注释里）。

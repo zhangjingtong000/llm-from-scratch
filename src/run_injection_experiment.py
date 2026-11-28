@@ -43,8 +43,8 @@
 
 用法::
 
-    python scripts/run_injection_experiment.py
-    python scripts/run_injection_experiment.py --only I1,I4,I5
+    python src/run_injection_experiment.py
+    python src/run_injection_experiment.py --only I1,I4,I5
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ def assert_not_archive(path: Path) -> None:
     ## 为什么需要一道硬守卫
 
     归档的 91 份是冻结的历史原件，有逐字节校验
-    （`scripts/verify_archive_integrity.py` 的 A4）。
+    （归档完整性校验脚本的 A4 项，脚本未随仓库提供）。
 
     这个脚本原先固定重写归档目录下的那份报告，
     于是每跑一次就破坏一次归档——**而检查一直都在**，
@@ -119,9 +119,9 @@ def render_markdown(d: dict) -> str:
         f"（{A['n_detected']}/{A['n_silent']} 个静默注入被检出）、"
         f"假警报率 {A['false_alarm_rate']:.1%}",
         "",
-        "> 本文件由 `scripts/run_injection_experiment.py` 自动生成，请勿手工编辑。",
+        "> 本文件由 `src/run_injection_experiment.py` 自动生成，请勿手工编辑。",
         "> 数据：`experiments/injection_experiment.json`。",
-        "> 配套：`reports/静默失效登记册.md`（案例集）、`src/audit/gates.py`（检测器）。",
+        "> 配套：静默失效登记册（案例集，未随仓库提供）、`src/audit/gates.py`（检测器）。",
         "",
         "---",
         "",
@@ -267,9 +267,9 @@ def render_markdown(d: dict) -> str:
         "## 六、复现",
         "",
         "```powershell",
-        "python scripts/run_injection_experiment.py",
+        "python src/run_injection_experiment.py",
         "# 只跑指定注入",
-        "python scripts/run_injection_experiment.py --only I1,I4,I5,I9",
+        "python src/run_injection_experiment.py --only I1,I4,I5,I9",
         "```",
         "",
     ]
@@ -494,7 +494,7 @@ def main() -> int:
     #
     # 原先这里固定重写归档目录下的报告文件。
     # 但归档的 91 份是**冻结的历史原件**，有逐字节校验
-    # （`scripts/verify_archive_integrity.py` 的 A4：须与提交 ec8265b 一致）。
+    # （归档完整性校验的 A4 项：须与提交 ec8265b 一致）。
     #
     # 于是每跑一次这个脚本就**破坏一次归档完整性**——
     # 2026-10-04 实跑时被 A4 抓到（1 份内容有差异）。

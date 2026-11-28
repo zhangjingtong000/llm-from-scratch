@@ -49,7 +49,7 @@ all = [
 ]
 
 [project.urls]
-Repository = "https://example.invalid/llm-from-scratch"
+Repository = "https://github.com/zhangjingtong000/llm-from-scratch"
 
 [project.scripts]
 # 统一入口：安装后可直接用 `llm` 而不是 `python -m src.cli`
@@ -64,6 +64,7 @@ packages = [
     "src.agent",
     "src.audit",
     "src.data",
+    "src.inference",
     "src.kernels",
     "src.model",
     "src.posttrain",

@@ -9,7 +9,14 @@ import os
 from pathlib import Path
 
 # ---------------------------------------------------------------- 根目录
-ROOT = Path(os.environ.get("LLM_ROOT", r"E:\llm-from-scratch")).resolve()
+#
+# 默认值从**本文件位置**推导（src/paths.py 的上两级），不再写死盘符。
+# 这样 clone 到任何目录、或在别的 cwd 下 `python -m src.cli info`，
+# 打印出来的项目根都是真实的仓库根。
+# 环境变量 `LLM_ROOT` 仍可覆盖，用于数据放在仓库外的场景。
+ROOT = Path(
+    os.environ.get("LLM_ROOT") or Path(__file__).resolve().parents[1]
+).resolve()
 
 DATA_DIR = ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"

@@ -793,7 +793,7 @@ def _build_i13() -> Injection:
 def _build_i14() -> Injection:
     """KV cache 的 offset 传错。
 
-    项目在写 `scripts/generate.py` 时验证过这条（正确 6.6e-07 / 错误 0.573），
+    项目在写生成脚本时验证过这条（正确 6.6e-07 / 错误 0.573），
     但那是一个**脚本内的验证**，不是 gate 集的一部分。
     """
     return Injection(

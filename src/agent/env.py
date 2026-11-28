@@ -358,7 +358,7 @@ def make_chain_arithmetic(n: int, seed: int = 42, n_ops: int = 2
 
     ## 为什么需要它
 
-    `scripts/sweep_agent_difficulty.py` 实测：只用 2 步数据训出的策略，
+    开发期的难度扫描脚本（未随仓库提供）实测：只用 2 步数据训出的策略，
     在 3 步任务上成功率从 100% 掉到 **13.3%**、4 步降到 **0%**。
     机制是模型学到了「`CALC`、`CALC`、`ANSWER`」这个**固定长度的
     动作模板**，而不是「一直算到算完」—— 3 步任务的正确答案是 13，

@@ -143,7 +143,7 @@ class SFTDataset:
       - 推理时输出退化为**同一个 token 的无限重复**
         （实测 ``sft-decladd.pt`` 输出 ``'333333333333'``，
         未右移损失 0.000001、复制率 100%，见
-        ``scripts/verify_target_shift_bug.py``）。
+        开发期的一次性诊断脚本（未随仓库提供））。
 
     教训：这类「静默正确但语义错误」的目标对齐问题不会让任何断言失败，
     只会让损失曲线看起来完美。它必须靠**显式的形状/语义测试**来防住
@@ -517,7 +517,7 @@ def make_agent_sft_data(
 
     ## 为什么需要（诊断的直接结论）
 
-    `scripts/diagnose_agent_format.py` 表明：**所有模型在
+    开发期的格式诊断脚本（未随仓库提供）表明：**所有模型在
     zero-shot / one-shot / two-shot 下跑完整 episode 的成功率都是 0/5**。
     平均步数几乎跑满（6.4~8.0 / 8），说明模型从未提交过合法答案。
 
@@ -546,7 +546,7 @@ def make_agent_sft_data(
 
     ## n_ops_list：把轨迹长度纳入覆盖
 
-    实测（`scripts/sweep_agent_difficulty.py`）：只用 2 步数据训出的策略，
+    实测（开发期的难度扫描脚本，未随仓库提供）：只用 2 步数据训出的策略，
     在 3 步任务上成功率从 100% 掉到 **13.3%**、4 步降到 **0%** ——
     因为模型学到的是「`CALC`、`CALC`、`ANSWER`」这个**固定长度模板**，
     而不是「一直算到算完」。
@@ -941,7 +941,7 @@ def train_sft(
     elif cfg.data_mode == "agent":
         # Agent 动作格式：教模型输出 `CALC <expr>` / `ANSWER <value>`。
         #
-        # 诊断（`scripts/diagnose_agent_format.py`）表明
+        # 诊断（开发期的格式诊断脚本，未随仓库提供）表明
         # zero-shot / one-shot / two-shot 的**任务成功率全为 0/5**，
         # 平均步数跑满 6.4~8.0/8 —— 模型从未提交过合法答案。
         # 所以这不是提示问题，而是格式能力完全缺失，

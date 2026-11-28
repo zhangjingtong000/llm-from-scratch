@@ -4,7 +4,6 @@
   "_baseline": "experiments/checkpoints/0.1b-official-final.pt（同架构、同数据、81.3M token）",
   "_caveat_data": "本配置必须配 cc-v2-32k 数据集。原因：cc-v1-32k 只有 40,632,320 token（uint16，77.5 MB），而 TokenDataset 用 rng.integers 有放回抽块，18310 步 × 32 块 = 585,920 次抽取会让每块被看 7.39 遍（官方 81.3M 那轮已经是 2.00 遍）——那时 CE 下降主要来自记忆而不是泛化。cc-v2-32k 由 scripts/build_cc_v2_corpus.py 产出：cc-v1（21,838 篇）+ cc-v2-ext（cc-wet-raw.jsonl 第 60000 篇起的 197,480 篇）+ fineweb-edu-clean（20,000 篇），预计约 200M token，重复率降到约 1.5 遍。",
   "_caveat_eval": "pretrain.py 的 evaluate() 复用同一个 TokenDataset，因此 result.json 里的 final_eval_loss / eval_history 是**训练集上的 loss**，检测不到过拟合。泛化必须另用 data/cleaned/eval-holdout.jsonl。",
-  "_reference": "reports/08_缺口与风险.md §七",
   "run_name": "0.1b-300m",
   "model": {
     "vocab_size": 32000,

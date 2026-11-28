@@ -46,9 +46,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-# 实验库的存放位置
+# 实验库的存放位置：默认是**仓库根**下的 experiments/。
+# 同样由本文件位置推导（src/experiment.py 的上两级），不写死盘符；
+# 环境变量 `LLM_EXPERIMENTS` 可覆盖。
 DEFAULT_STORE_ROOT = Path(
-    os.environ.get("LLM_EXPERIMENTS", r"E:\llm-from-scratch\experiments")
+    os.environ.get("LLM_EXPERIMENTS")
+    or (Path(__file__).resolve().parents[1] / "experiments")
 )
 
 

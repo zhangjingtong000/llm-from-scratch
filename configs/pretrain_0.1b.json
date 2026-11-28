@@ -1,6 +1,5 @@
 {
   "_comment": "0.1B 正式预训练配置。数值来自 experiments/checkpoints/0.1b-official_result.json，是实际跑过的配置，不是设想值。",
-  "_reference": "reports/M4_预训练完整报告.md",
   "run_name": "0.1b-official",
   "model": {
     "vocab_size": 32000,

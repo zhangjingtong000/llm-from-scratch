@@ -24,7 +24,7 @@ Attention kernel 是同类风险的高发区，因为：
   - 数值方向：均匀输入下输出应为 V 的（近似）行均值
   - 梯度：与 fp64 手写参考对照，而非仅与另一个同源实现对照
 
-本次实测抓到的真实 bug（详见 reports/M5_Triton_Kernel报告.md）：
+本次实测抓到的真实 bug（定位过程写在下方对应用例的注释里）：
   a) dK 漏乘 scale —— 症状是"每个 token 的相对误差完全相同"（常数倍）
   b) dQ 在 KV 并行 kernel 里被 last-writer-wins 覆盖
   c) GQA 反向 dk/dv 写回用了 KV 头空间 stride，G 个 Q 头互相覆盖
@@ -41,6 +41,7 @@ from __future__ import annotations
 import math
 import sys
 import traceback
+from functools import wraps
 from pathlib import Path
 
 import torch
@@ -93,6 +94,22 @@ TOL = {
 
 
 class _Result:
+    """断言登记器。
+
+    ## 这里踩过一个真实的「测试静默失效」
+
+    初版 `check()` 只记录失败、不抛异常，于是 pytest 看到的是「函数正常返回」
+    —— 哪怕 `R.check('x', False)` 也报 `1 passed`。一个以「静默失效检测」
+    为主题的仓库，自己的测试套件先静默失败，是非常典型的自我打脸。
+
+    现在的契约：
+      - `check()` 仍然记录失败（便于 standalone 跑出完整清单）
+      - 每个 `test_*` 函数都被 `_strict` 包一层，**函数结束后**若有新增
+        失败就 `raise AssertionError`
+    这样 pytest 会判 fail，同时 standalone 的 `main()` 还能把所有用例跑完、
+    打印完整失败清单（而不是第一个失败就中断）。
+    """
+
     def __init__(self) -> None:
         self.passed = 0
         self.failed = 0
@@ -106,6 +123,22 @@ class _Result:
             self.failed += 1
             self.failures.append(f"{name}: {detail}")
             print(f"  [FAIL] {name}  {detail}")
+
+
+class _AssertionFailure(AssertionError):
+    """由 `_strict` 抛出：失败**已经**记进 R，main() 不要重复计数。"""
+
+
+def _strict(fn):
+    """把「记录失败」变成「真的让 pytest 失败」。"""
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        before = R.failed
+        fn(*args, **kwargs)
+        new = R.failed - before
+        if new:
+            raise _AssertionFailure(f"{new} 条断言失败（详见上方 [FAIL]）")
+    return wrapper
 
 
 R = _Result()
@@ -139,6 +172,7 @@ def _naive_infeasible(T: int, D: int, dtype: torch.dtype) -> bool:
     return 2 * T * D * elem * 2.0 > 101_376
 
 
+@_strict
 def test_forward_matches_sdpa() -> None:
     """前向与 torch SDPA 数值一致（多个 shape 组合）。"""
     print("\n[1] 前向与 torch.nn.functional.scaled_dot_product_attention 对照")
@@ -191,6 +225,7 @@ def test_forward_matches_sdpa() -> None:
 
 
 # ================================================================ 2. 语义断言：因果性
+@_strict
 def test_causal_semantics() -> None:
     """因果性的**语义**验证，而不是"跑通就算"。
 
@@ -258,6 +293,7 @@ def test_causal_semantics() -> None:
 
 
 # ================================================================ 3. GQA 语义
+@_strict
 def test_gqa_semantics() -> None:
     """GQA 的**语义**验证：Q 头 h 必须读取 KV 头 h // G。
 
@@ -317,6 +353,7 @@ def test_gqa_semantics() -> None:
 
 
 # ================================================================ 4. 边界情况
+@_strict
 def test_edge_cases() -> None:
     """边界：seq_len=1、非 BLOCK 整数倍、极短、极长。"""
     print("\n[4] 边界情况")
@@ -368,6 +405,7 @@ def test_edge_cases() -> None:
 
 
 # ================================================================ 5. 数值方向 / 单调性
+@_strict
 def test_numerical_direction() -> None:
     """数值方向断言——针对"不报错的语义 bug"。
 
@@ -446,6 +484,7 @@ def test_numerical_direction() -> None:
 
 
 # ================================================================ 6. 反向传播
+@_strict
 def test_backward() -> None:
     """反向传播与 **fp64 手写参考** 对照。
 
@@ -560,6 +599,7 @@ def test_backward() -> None:
 
 
 # ================================================================ 7. 与手写 PyTorch 参考互验
+@_strict
 def test_references_agree() -> None:
     """两个参考实现（gqa_reference 与 SDPA）自身必须一致。
 
@@ -584,6 +624,7 @@ def test_references_agree() -> None:
 
 
 # ================================================================ 8. 输入校验
+@_strict
 def test_input_validation() -> None:
     """非法输入必须**显式报错**，而不是静默算出错误结果。
 
@@ -625,6 +666,7 @@ def test_input_validation() -> None:
 
 
 # ================================================================ 9. 非连续输入
+@_strict
 def test_noncontiguous() -> None:
     """非连续张量（stride 不为紧凑布局）也必须正确处理。
 
@@ -680,6 +722,9 @@ def main() -> int:
     for name, fn in tests:
         try:
             fn()
+        except _AssertionFailure:
+            # 失败已由 R.check 记入 failures，这里不再重复计数
+            pass
         except Exception:  # noqa: BLE001
             R.failed += 1
             R.failures.append(f"{name} 崩溃")

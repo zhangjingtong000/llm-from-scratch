@@ -2,7 +2,7 @@
 
 ## 为什么这是「小而完整」的能力
 
-项目的推理能力此前只存在于脚本里（`scripts/generate.py`），
+项目的推理能力此前只存在于开发期的一次性生成脚本里（未随仓库提供），
 要跑一次得敲一长串命令行参数。本模块把它包成一个服务，
 于是：
 
@@ -78,7 +78,7 @@ class Engine:
 
         # ## 为什么服务里值得开 compile
         #
-        # 实测（`scripts/bench_inference_optimization.py`，7.9M 模型）：
+        # 实测（开发期的推理基准脚本，未随仓库提供；7.9M 模型）：
         #
         #   no_grad            32.0 ms
         #   inference_mode     27.7 ms

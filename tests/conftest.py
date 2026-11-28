@@ -27,7 +27,13 @@ if not (ROOT / "scripts").is_dir():
     ]
 
 # experiments/ 是运行产物（tokenizer 等），公开版不发布。
-if not (ROOT / "experiments").is_dir():
+#
+# 注意这里判断的是**具体产物文件**，不是目录是否存在：
+# `ExperimentStore.__init__` 会 `mkdir(exist_ok=True)` 建出 experiments/，
+# 于是「跑过一次 `python -m src.cli info`」就会让目录出现。若按目录判断，
+# 跳过会静默失效，随后 test_target_shift 在 collection 后因缺 tokenizer
+# 直接 FileNotFoundError —— 而用户只是跑了一下项目体检。
+if not (ROOT / "experiments" / "tokenizers" / "vocab-32k.json").exists():
     collect_ignore.append("test_target_shift.py")
 
 

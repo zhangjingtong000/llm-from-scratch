@@ -46,11 +46,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from data.token_dataset import TokenDataset, write_token_shards  # noqa: E402
+from paths import SPECIAL_TOKENS as ALL_SPECIAL_TOKENS  # noqa: E402
 from tokenizer.bpe import BPETokenizer  # noqa: E402
 
-# 特殊 token 约定：占用 id 0..3，字节值从 id 4 开始。
-# 与 tests/test_bpe.py 的 SPECIAL 保持一致，避免训练/评测两套编号。
-SPECIAL_TOKENS = ["<|pad|>", "<|bos|>", "<|eos|>", "<|unk|>"]
+# 特殊 token 的**唯一真相源**是 `src/paths.py` 的 `SPECIAL_TOKENS`（共 7 个：
+# pad/bos/eos/unk + SFT 的 user/assistant/system）。
+#
+# 语料准备阶段只写前 4 个（占 id 0..3），因为预训练语料里不会出现对话角色标记；
+# 多写 3 个会让词表里多出 3 个永远用不到的 id，且与 SFT 侧的 id 编号错位。
+# 因此这里取子集，而不是另抄一份常量 —— 两边各写一份的结果是
+# 改了一边、另一边静默地继续用旧编号。
+PREPARE_SPECIAL_TOKENS = ALL_SPECIAL_TOKENS[:4]
+SPECIAL_TOKENS = PREPARE_SPECIAL_TOKENS
 TEXT_KEYS = ("text", "content", "raw", "document")
 
 

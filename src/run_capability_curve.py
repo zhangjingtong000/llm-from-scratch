@@ -53,8 +53,8 @@
 
 用法::
 
-    python scripts/run_capability_curve.py --sizes 7m,13m,26m
-    python scripts/run_capability_curve.py --checkpoints ...   # 复用已有 ckpt
+    python src/run_capability_curve.py --sizes 7m,13m,26m
+    python src/run_capability_curve.py --checkpoints ...   # 复用已有 ckpt
 """
 
 from __future__ import annotations
