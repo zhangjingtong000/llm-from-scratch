@@ -14,7 +14,10 @@ license = { text = "MIT" }
 # 这里只列**源码里真正 import** 的包；
 # 完整环境快照（含全部传递依赖）见 requirements-lock.txt。
 dependencies = [
-    "torch==2.6.0+cu124",
+    # 写 `2.6.0` 而不是 `2.6.0+cu124`：后者是 PyTorch 官方索引上的
+    # local version 标记，默认 PyPI 上不存在。CUDA 版本由索引地址决定：
+    #   pip install -e . --extra-index-url https://download.pytorch.org/whl/cu124
+    "torch==2.6.0",
     "numpy==2.2.6",
     # Python 标准库 re 不支持 \p{L} 等 Unicode 属性转义，
     # 而 GPT-2 预分词正则需要它们。
@@ -57,8 +60,9 @@ llm = "src.cli:main"
 
 [tool.setuptools]
 # 关键：把 src/ 作为**顶层包**暴露，使 `import model.transformer`
-# 与现有代码里的 `sys.path.insert(parents[1])` 风格兼容。
-# 现有 150 个脚本依赖这种扁平导入，改成 src.model.* 会破坏它们。
+# 与源码里 `sys.path.insert(parents[1])` 的扁平导入风格兼容。
+# 这份代码库全程用 `from model.transformer import Transformer`，
+# 若改成 `src.model.*` 则每条入口都要跟着改，风险大于收益。
 packages = [
     "src",
     "src.agent",
@@ -100,8 +104,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# 脚本目录大量使用 sys.path.insert 后再 import，必然触发 E402
-"scripts/*" = ["E402"]
+# 脚本与测试常在 sys.path.insert 之后再 import，必然触发 E402
+"tools/*" = ["E402"]
 "tests/*" = ["E402"]
 
 # ================================================================ 已知豁免
@@ -138,7 +142,7 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 # ndarray 的算术在 mypy 里噪声很大，先放开
 disable_error_code = ["operator", "arg-type", "assignment", "return-value"]
-exclude = ["reference/", "scripts/"]
+exclude = ["reference/", "tools/"]
 
 [[tool.mypy.overrides]]
 # 核心数学/模型代码逐步收紧
@@ -149,7 +153,10 @@ disallow_untyped_defs = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = "-q --no-header -p no:cacheprovider"
+# 不加 `--no-header`：conftest 用 `pytest_report_header` 打印「本次跳过了哪些
+# 测试文件」，`--no-header` 会把这段头部输出整个吞掉——跳过依然是静默的。
+# 末尾另有一份 `pytest_terminal_summary` 输出，两处兜底。
+addopts = "-q -p no:cacheprovider"
 filterwarnings = [
     "ignore::DeprecationWarning",
     # requests/urllib3 的版本告警与本项目无关，但会污染 CI 输出

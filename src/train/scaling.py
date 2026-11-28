@@ -475,3 +475,193 @@ def compute_optimal_allocation(
     best["tokens_per_param"] = best["D"] / best["N"]
     best["compute_budget_flops"] = compute_budget
     return best
+
+
+# ================================================================ CLI
+#
+# 拟合器本身需要一个可跑的入口，否则 scaling.py 只是一堆没人调用的函数。
+#
+# 两条路径：
+#
+#   `--points <json>` : 用真实训练点（`train_scaling_point` 的输出）
+#   `--demo`          : 用**合成**数据验证拟合器能不能回收已知参数
+#
+# demo 的意义不是「展示拟合结果」，而是**校准拟合器本身**：
+# 数据按 L = E + A/N^alpha + B/D^beta 生成，参数已知；
+# 若拟合回收不出这组参数，那真实数据上的拟合结果也不可信。
+# 它绝不能当作本项目的缩放律结论——那是真实训练点的活。
+
+# 合成数据用的真值（量级取 Chinchilla 论文的公开拟合值）
+DEMO_TRUE = {"E": 1.69, "A": 406.4, "alpha": 0.34, "B": 410.7, "beta": 0.28}
+
+
+def demo_points(n_points: int = 6, seed: int = 0,
+                noise: float = 0.005) -> list[ScalingPoint]:
+    """按幂律真值合成数据点，供 `--demo` 校准拟合器。"""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    sizes_m = [1, 2, 5, 10, 25, 50, 100]
+    p = DEMO_TRUE
+    out: list[ScalingPoint] = []
+    for m in sizes_m[:n_points]:
+        n = int(m * 1e6)
+        d = 20 * n                      # Chinchilla 的 20 token/参数配比
+        loss = (p["E"] + p["A"] * n ** (-p["alpha"])
+                + p["B"] * d ** (-p["beta"]))
+        loss += float(rng.normal(0.0, noise))
+        out.append(ScalingPoint(
+            name=f"N{m}M", n_params=n, n_params_total=n,
+            n_tokens=d, final_loss=loss,
+        ))
+    return out
+
+
+def points_from_json(path: str | Path) -> list[ScalingPoint]:
+    """从 JSON 读数据点。
+
+    接受两种形状：裸列表，或 ``{"points": [...]}``。每项至少要有
+    ``name`` / ``n_params`` / ``n_tokens`` / ``final_loss``；
+    ``n_params_total`` 缺省时取 ``n_params``。
+    """
+    import json
+
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    rows = raw["points"] if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        raise SystemExit(f"{path}: 期望列表或 {{'points': [...]}}")
+    pts: list[ScalingPoint] = []
+    for i, r in enumerate(rows):
+        missing = [k for k in ("n_params", "n_tokens", "final_loss")
+                   if k not in r]
+        if missing:
+            raise SystemExit(f"{path}: 第 {i} 项缺字段 {missing}")
+        n = int(r["n_params"])
+        pts.append(ScalingPoint(
+            name=str(r.get("name", f"P{i}")),
+            n_params=n,
+            n_params_total=int(r.get("n_params_total", n)),
+            n_tokens=int(r["n_tokens"]),
+            final_loss=float(r["final_loss"]),
+            loss_std=float(r.get("loss_std", 0.0)),
+            n_seeds=int(r.get("n_seeds", 1)),
+        ))
+    return pts
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import json
+
+    ap = argparse.ArgumentParser(
+        prog="llm scaling",
+        description="Scaling Law 拟合与外推验证",
+    )
+    src = ap.add_mutually_exclusive_group(required=True)
+    src.add_argument("--points", default="",
+                     help="数据点 JSON：列表或 {'points': [...]}")
+    src.add_argument("--demo", action="store_true",
+                     help="用合成数据校准拟合器（不是本项目的结论）")
+    ap.add_argument("--x-key", default="n_params",
+                    choices=["n_params", "n_params_total", "n_tokens",
+                             "compute_flops"],
+                    help="幂律的自变量（默认非 embedding 参数量）")
+    ap.add_argument("--demo-points", type=int, default=6,
+                    help="--demo 时合成几个点（3..7）")
+    ap.add_argument("--compute-budget", type=float, default=0.0,
+                    help="算力预算 FLOPs；给出则求最优 (N, D) 分配")
+    ap.add_argument("--out", default="", help="结果 JSON 输出路径")
+    args = ap.parse_args(argv)
+
+    if args.demo:
+        print("=" * 78)
+        print("Scaling Law 拟合器校准（**合成数据**，不是本项目的缩放律结论）")
+        print("=" * 78)
+        print(f"真值：{DEMO_TRUE}")
+        points = demo_points(args.demo_points)
+    else:
+        points = points_from_json(args.points)
+        print("=" * 78)
+        print("Scaling Law 拟合")
+        print("=" * 78)
+
+    print(f"数据点 {len(points)} 个，自变量 x_key={args.x_key}")
+    print()
+    print(f"  {'name':<10} {'N':>12} {'D':>12} {'loss':>9}")
+    for p in sorted(points, key=lambda q: getattr(q, args.x_key)):
+        print(f"  {p.name:<10} {p.n_params:>12,} {p.n_tokens:>12,} "
+              f"{p.final_loss:>9.4f}")
+    print()
+
+    payload: dict = {"points": [p.to_dict() for p in points],
+                     "x_key": args.x_key}
+
+    # ---- 幂律拟合
+    fit = fit_power_law(points, x_key=args.x_key, method="grid")
+    payload["fit"] = fit
+    print(f"[幂律] L = E + A / x^alpha   （x = {args.x_key}）")
+    print(f"  E     = {fit['E']:.4f}")
+    print(f"  A     = {fit['A']:.4g}")
+    print(f"  alpha = {fit['alpha']:.4f}")
+    print(f"  R²    = {fit['r2']:.4f}   RMSE = {fit['rmse']:.4f}   "
+          f"平均相对误差 = {fit['mean_rel_error']:.2%}")
+    if args.demo:
+        d_alpha = abs(fit["alpha"] - DEMO_TRUE["alpha"])
+        d_e = abs(fit["E"] - DEMO_TRUE["E"])
+        print(f"  回收误差：E {d_e:.3f}（真值 {DEMO_TRUE['E']}）"
+              f"  alpha {d_alpha:.3f}（真值 {DEMO_TRUE['alpha']}）")
+        payload["recovery_error"] = {"E": d_e, "alpha": d_alpha}
+    print()
+
+    # ---- 外推验证
+    try:
+        ext = extrapolation_test(points, x_key=args.x_key, n_holdout=1)
+        payload["extrapolation"] = ext
+        print(f"[外推] 用 {len(ext['fit_on'])} 个点拟合，预测 "
+              f"{ext['tested_on'][0]}")
+        for p in ext["predictions"]:
+            print(f"  实际 {p['actual']:.4f}  预测 {p['predicted']:.4f}  "
+                  f"相对误差 {p['rel_error']:.2%}")
+        print(f"  平均相对误差 {ext['mean_rel_error']:.2%}，"
+              f"最大 {ext['max_rel_error']:.2%}")
+    except ValueError as exc:
+        print(f"[外推] 跳过：{exc}")
+    print()
+
+    # ---- 完整形式（需要 N、D 都变化）
+    try:
+        ch = fit_chinchilla_form(points)
+        payload["chinchilla"] = ch
+        print("[完整形式] L = E + A/N^alpha + B/D^beta")
+        print(f"  E={ch['E']:.4f}  alpha={ch['alpha']:.3f}  "
+              f"beta={ch['beta']:.3f}  R²={ch['r2']:.4f}")
+    except (ValueError, RuntimeError) as exc:
+        print(f"[完整形式] 跳过：{exc}")
+    print()
+
+    # ---- 最优分配
+    if args.compute_budget > 0:
+        alloc = compute_optimal_allocation(
+            payload.get("chinchilla", fit), args.compute_budget)
+        payload["allocation"] = alloc
+        print(f"[最优分配] 预算 {args.compute_budget:.3g} FLOPs（C ≈ 6ND）")
+        if "error" in alloc:
+            print(f"  {alloc['error']}")
+        else:
+            print(f"  N = {alloc['N']:.3g}   D = {alloc['D']:.3g}   "
+                  f"预测 loss = {alloc['loss']:.4f}   "
+                  f"D/N = {alloc['tokens_per_param']:.1f}")
+        print()
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        print(f"[写入] {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

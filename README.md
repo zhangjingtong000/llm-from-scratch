@@ -1,14 +1,20 @@
 # llm-from-scratch
 
+[![CI](https://github.com/zhangjingtong000/llm-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/zhangjingtong000/llm-from-scratch/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%20%7C%203.13-blue.svg)](pyproject.toml)
+
 从零实现一个 Transformer 语言模型：byte-level BPE 分词器、LLaMA 风格架构、手写 Triton
 FlashAttention（`src/kernels/attention.py` 里 5 个 `@triton.jit` kernel：naive / tiled /
 FA2 三种前向，加两个反向 kernel；模型侧在 `Attention.forward` 里按序列长度切分支，
-`seq_len >= triton_min_seq_len`（默认 1024）时走 tiled kernel，否则走手写 PyTorch
-路径）、预训练与后训练循环。不依赖 `transformers`，也不依赖
-`tokenizers`——运行期 import 只有 `torch` / `numpy` / `regex` / `datasets` / `triton` /
-`scipy`。
-`src/` 20,825 行 / 41 个 Python 文件，`tests/` 8,501 行 / 29 个文件（`wc -l` 口径，
-2026-11-28 实测）。
+`seq_len >= triton_min_seq_len`（默认 1024）时走 tiled kernel，否则走手写的 PyTorch
+路径）、预训练与后训练循环、一个纯标准库的推理服务，以及一套把「验证有效吗」变成
+数字的注入实验。不依赖 `transformers`，也不依赖 `tokenizers`——运行期 import 只有
+`torch` / `numpy` / `regex` / `datasets` / `triton` / `scipy`。
+
+`src/` 21,135 行 / 40 个 Python 文件，`tests/` 9,300 行 / 35 个文件（`wc -l` 口径）。
+
+![架构图](docs/architecture.png)
 
 ---
 
@@ -16,10 +22,15 @@ FA2 三种前向，加两个反向 kernel；模型侧在 `Attention.forward` 里
 
 ### 1. 为什么拒绝 `F.scaled_dot_product_attention`
 
-模型前向是手写矩阵乘 + 手写 softmax，不走 SDPA。SDPA 把「表示怎么算」和「反向怎么算」
-打包成黑盒，而这个项目要的正是黑盒挡住的部分——反向里每个梯度张量的形状、来源与数值
-都要能被单独验证，否则「我实现了 FlashAttention 反向」无法举证。SDPA 在这里只有一个
-身份：**数值对照基准**（`sdpa_reference`，测试里用来比对 ULP），前向永不调用它。
+前向不走 SDPA。SDPA 把「表示怎么算」和「反向怎么算」打包成黑盒，而这个项目要的正是
+黑盒挡住的部分——反向里每个梯度张量的形状、来源与数值都要能被单独验证，否则
+「我实现了 FlashAttention 反向」无法举证。SDPA 在这里只有一个身份：**数值对照基准**
+（`sdpa_reference`，测试里用来比对 ULP），前向永不调用它。
+
+**一处必须说清的措辞**：Triton 路径的 softmax 是 kernel 内手写的 online softmax
+（running max `m` + running sum `l`）；但 PyTorch 回退路径只对手写矩阵乘，
+softmax 用的是 `F.softmax`（`transformer.py:983`、`:1254`、`:1401`）。
+所以准确说法是「**不走 SDPA**」，而不是「每个 softmax 都手写」。
 
 ### 2. FlashAttention 反向：dk/dv/dq 的推导与封装
 
@@ -32,11 +43,9 @@ tiled kernel 前向用 online softmax 维护 running max `m` 与 running sum `l`
 
 `D` 只依赖 `O` 与 `dO`，`P` 只依赖 `LSE` 与 `QKᵀ`，所以显存是 `O(T)` 而非 `O(T²)`。
 封装用 `torch.autograd.Function`：`forward` 存 `LSE` 供 `backward` 重算 `P`，`backward`
-返回 `(dq, dk, dv)`。梯度因此天然接进 autograd 图。模型侧在 `Attention.forward` 里按
-序列长度切分支（`triton_min_seq_len`，默认 1024）：短序列走手写 PyTorch、长序列走
-Triton，是同一算子的两种实现，消融实验只需改阈值这一个变量。两条路径的输出与梯度
-一致性由 `tests/test_triton_attention_wiring.py` 守着——它同时断言分支**真的**被
-走到（`Attention.last_used_triton`），而不只是「两边输出碰巧相等」。
+返回 `(dq, dk, dv)`。梯度因此天然接进 autograd 图。两条路径的输出与梯度一致性由
+`tests/test_triton_attention_wiring.py` 守着——它同时断言分支**真的**被走到
+（`Attention.last_used_triton`），而不只是「两边输出碰巧相等」。
 
 ### 3. BPE 为什么不引 `tokenizers`
 
@@ -79,46 +88,56 @@ merge 序列）、过程可观测（每轮 merge 频次与压缩率）、特殊 
 | 评估 loss | **5.9321 → 3.6304** |
 | 峰值显存 | 2,674 MB |
 
-## 前置要求
+## 安装
 
-跑完整功能需要 NVIDIA GPU、自备语料与自训权重。只想验证链路通不通，一块消费级显卡就够了：
-`pytest` 与「三分钟复现」都不需要外部语料，后者只要一个纯文本文件。
+```bash
+# 1) 装依赖。torch 走 PyTorch 官方索引——`2.6.0+cu124` 在默认 PyPI 上不存在，
+#    直接 `pip install -r requirements.txt` 会报
+#    "No matching distribution found for torch==2.6.0+cu124"。
+pip install -r requirements.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu124
 
-- **运行环境**：Python 3.13，`torch 2.6.0+cu124`、`numpy`、`regex`；跑能力曲线脚本
-  （`src/run_capability_curve.py`）还需要 `scipy`。Windows 上 Triton 官方
-  不发轮子，另装 `triton-windows==3.2.0.post21 --no-deps`（命令见「快速开始」）。
-- **GPU**：FlashAttention 的 Triton kernel 需要 NVIDIA GPU。不装 `triton` 时
-  `Attention.forward` 会自动退回手写 PyTorch 路径（数值等价，只是没有 kernel 的
-  显存/速度优势），模型本身在 CPU 上也能前向。本文所有实测数字都来自单卡
-  RTX 4060 Laptop 8GB。
-- **语料**：仓库自带 `tools/prepare_corpus.py`，把纯文本 / jsonl 转成 uint16 分片，并训练
-  或加载 BPE tokenizer，这是「最小可运行」的入口。
-  各环节的实现与编排都在：`src/data/` 下 `fetch.py`、`clean.py`、`dedup.py`、`quality.py`、
-  `contamination.py`、`pipeline_stats.py`（`tests/test_clean.py`、`test_dedup.py` 覆盖规则），
-  **`tools/build_corpus.py` 把它们串成一条命令**：
+# 2) 装本仓库（editable，之后可以直接用 `llm` 命令）
+pip install -e .
 
-  ```bash
-  python tools/build_corpus.py --input raw.jsonl --out-dir data/clean \
-      --dedup minhash --contamination-eval evals/test.jsonl
-  ```
+# 3) Triton kernel（可选）。Windows 官方没有发行版，必须用第三方轮子且加 --no-deps：
+pip install "triton-windows==3.2.0.post21" --no-deps
+#    Linux/macOS：pip install triton==3.2.0
+```
 
-  跑完得到 `corpus.jsonl` 与 `pipeline-stats.json`（每个阶段的留存率、丢弃原因、耗时）。
-  两个需要注意的地方：**`--quality heuristic` 是 Gopher 英文规则**（按空格分词），
-  中文语料会被整批判负——脚本检测到中日韩字符占比 > 50% 会直接警告，中文语料请加
-  `--skip-quality` 或改用 `--quality nsfw`；**污染检测只报告不删**，删不删是人的决定。
-  `data/` 与原始语料不入库。
-- **权重**：不含预训练 checkpoint（208 MB 的 `model.safetensors` 不入库），需自行训练。
-  最快的路径是「三分钟复现」：`bash tools/train_min.sh` 约 24 秒产出可评测 checkpoint；
-  要更大规模，按「快速开始」把 `--preset` 与 `--target-tokens` 调大。
+**为什么 `triton-windows` 没写进 `requirements.txt`**：它必须带 `--no-deps` 安装
+（依赖声明会拉官方 triton 或降级 torch），而 `pip install -r` 没法对单行加参数。
+写进去就会把好不容易配好的环境弄坏，所以只在文档里单独给命令。
+
+不装 Triton 也能跑：`Attention.forward` 会自动退回手写 PyTorch 路径（数值等价，
+只是没有 kernel 的显存/速度优势），模型本身在 CPU 上也能前向。
+
+### Windows 上中文输出乱码
+
+PowerShell 管道的默认编码是系统代码页（简体中文为 cp936），而 Python 3.13 的
+stdout 是 UTF-8，两者不一致时中文会变成乱码或直接抛 `UnicodeDecodeError`。
+在命令前设一次环境变量即可：
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+$env:PYTHONUTF8 = "1"
+```
+
+或者在「设置 → 时间和语言 → 语言和区域 → 管理语言设置 → 更改系统区域设置」里
+勾选「Beta：使用 Unicode UTF-8 提供全球语言支持」。
 
 ## 快速开始
 
 ```bash
-pip install -r requirements.txt                        # torch 2.6.0+cu124 / numpy / regex
-pip install triton-windows==3.2.0.post21 --no-deps     # Windows：官方无发行版
+llm                                  # 列出全部子命令
+llm info                             # 环境 / 数据 / 模型 / 实验记录体检
+llm fetch --help                     # 数据下载（需要 datasets 与网络）
+llm train --help                     # 预训练
+llm serve --help                     # HTTP 推理服务
+llm audit                            # 静默失效注入实验
+llm agent --tasks 2                  # 可验证任务套件（dry-run，不碰模型）
+llm scaling --demo                   # Scaling Law 拟合器校准（合成数据）
 ```
-
-跑测试：`python -m pytest -q`
 
 三步从零跑通「造数据 → 训几十步 → 评测」：
 
@@ -130,24 +149,18 @@ python tools/prepare_corpus.py --input corpus.txt --out-dir data/demo \
     --target-tokens 2000000 --val-ratio 0.05 --val-prefix val
 
 # 2) 训几十步（--vocab-size 需 >= tokenizer 实际词表，小语料通常学不满）
-#    注意 --lr 3e-3：这是「三分钟复现」里 ppl 152 的那组超参。
-#    用 argparse 默认的 3e-4 也能跑通，但 20 步内降不下去，同一份数据会得到 ppl ≈ 730。
 python src/train/pretrain.py --data-dir data/demo --preset tiny \
     --vocab-size 2048 --max-steps 20 --seq-len 256 --micro-batch 8 \
     --grad-accum 1 --lr 3e-3 --dtype bf16 --out-dir runs/demo --run-name tiny_min
 
 # 3) 在 val 分片上算 eval loss 与 perplexity
 python tools/eval.py --checkpoint runs/demo/tiny_min.pt --data-dir data/demo \
-    --prefix val --seq-len 256 --batch-size 8 --batches 10 \
-    --out runs/demo/eval.json
+    --prefix val --seq-len 256 --batch-size 8 --batches 10 --out runs/demo/eval.json
 ```
 
 同样的三步可以用一条命令跑完：`bash tools/train_min.sh`（Git Bash / WSL / Linux / macOS）。
-脚本会自动把模型词表对齐到 tokenizer 的实际词表。
-
-分片格式为 `{prefix}_{i:05d}.bin`（uint16，`TokenDataset` 用 `np.memmap` 读）。训练入口
-是 `src/train/pretrain.py`；数据准备与评测由 `tools/prepare_corpus.py`、`tools/eval.py`
-提供；`scripts/` 下的一次性实验脚本不在仓库。
+脚本会自己探测 `python3` / `python`（WSL 上通常只有前者），并把模型词表对齐到
+tokenizer 的实际词表。
 
 ## 三分钟复现（实测）
 
@@ -165,33 +178,43 @@ RTX 4060 Laptop 8GB / Python 3.13 / torch 2.6.0+cu124 / bf16 / 单卡。
 | val 评测 | **loss 5.0240 / ppl 152.0**（20,480 token） |
 | 端到端 | **24 s**（含训练 tokenizer 与写 200 万分片） |
 
-这组数字证明的是**链路可用**，不是模型质量：20 步、0.56M 参数、几百字语料重复出的
-200 万 token，只够看 loss 往下走。0.1B 那一组见上表。
+## loss 曲线
+
+![loss 曲线](docs/loss_curve.png)
+
+同一套脚本跑 300 步（`STEPS=300`，13.6 s）。**这张图要配着读**：语料只有几百字，
+被 `--target-tokens` 重复补齐到 200 万 token，val 分片也从同一份语料切出，
+所以 train 与 eval 一起趋近 0——那证明的是**链路能跑、记忆在发生**，不是泛化。
+真正的泛化数字是上面 0.1B 那张表（81.3M token、独立验证集）。
+
+图由 `python tools/plot_runs.py --run runs/tiny300/tiny300_result.json` 生成；
+架构图由 `python tools/plot_architecture.py` 生成。两张图都是代码画的，
+改结构就改脚本，图跟着变。
 
 ## 评测
 
-公开版的评测工具只做自回归评测：`tools/eval.py` 加载 checkpoint，在给定分片上算 eval loss
-与 perplexity，输出 `{"loss": ..., "ppl": ..., "tokens": ...}`。
+`tools/eval.py` 加载 checkpoint，在给定分片上算 eval loss 与 perplexity，输出
+`{"loss": ..., "ppl": ..., "tokens": ...}`。token 数是**实际参与 loss 的 token 数**
+（batches × batch_size × seq_len），因此不同 batch/seq 配置下的 loss 可直接比较。
 
 ```bash
 python tools/eval.py --checkpoint runs/demo/tiny_min.pt --data-dir data/demo \
     --prefix val --seq-len 256 --batch-size 8 --batches 10 --out runs/demo/eval.json
 ```
 
-开发期还做过 LAMBADA 下游评测，回答的是「这个模型除了 loss 还会什么」：取 LAMBADA 测试集
-5,153 条，用与本项目相同的分词器，在原生 checkpoint 上算目标词最后位置的 log-likelihood
-并与其他候选比。结果对照 GPT-2（124M）为 **7.33% vs 27.00%**（McNemar p=1.1e-14，63 对 4）。
-该评测脚本、`reports/` 与 `experiments/` 不随仓库公开：它们绑在一次性实验编排与 0.1B 权重
-产物上，脱离内部目录无法复现，公开一个跑不出同样数字的脚本没有意义。
+开发期还做过 LAMBADA 下游评测：取测试集 5,153 条，用同一分词器算目标词最后位置的
+log-likelihood 并与其他候选比，结果对照 GPT-2（124M）为 **7.33% vs 27.00%**
+（McNemar p=1.1e-14，63 对 4）。该评测脚本绑在一次性实验编排与 0.1B 权重产物上，
+不随仓库公开——公开一个跑不出同样数字的脚本没有意义。
 
-## 仓库里还有什么（未在快速开始里覆盖）
+## 仓库里还有什么
 
-上面的链路只用到 `src/model`、`src/train`、`src/tokenizer` 与 `tools/`。除此之外还有
-约 9,300 行（占 `src/` 的 44%）已经实现、可以直接用的能力，它们不在快速开始里：
+上面快速开始只用到 `src/model`、`src/train`、`src/tokenizer` 与 `tools/`。其余能力
+全部有入口，可以按下面的命令直接跑：
 
 | 模块 | 行数 | 做什么 | 入口 |
 | --- | --- | --- | --- |
-| `src/cli.py` | 329 | 统一命令行入口，9 个子命令 | `llm <子命令>` |
+| `src/cli.py` | 350 | 统一命令行入口，12 个子命令 | `llm` |
 | `src/serve.py` | 295 | 纯标准库 `http.server` 的推理服务，不依赖 flask/fastapi | `llm serve` |
 | `src/inference/spec_decode.py` | 672 | 推测解码：MTP 深度当自草稿，不需要单独训小模型 | `tests/test_spec_decode.py` |
 | `src/posttrain/sft.py` | 1,252 | 监督微调 | `llm sft` |
@@ -199,57 +222,121 @@ python tools/eval.py --checkpoint runs/demo/tiny_min.pt --data-dir data/demo \
 | `src/posttrain/rlvr.py` | 817 | 可验证奖励的拒绝采样微调 | `llm rlvr` |
 | `src/posttrain/grpo.py` | 741 | 组相对策略优化 | `llm grpo` |
 | `src/audit/gates.py` | 1,778 | 静默失效检测 gate 库：断言针对规格而非数值 | `tests/test_metric_gates.py` |
-| `src/audit/injections.py` | 1,328 | 静默失效注入 / 变异测试，把「验证有效吗」变成检出率 | 入口未随公开版提供（内部 `scripts/`） |
-| `src/agent/env.py` | 667 | 可验证环境 + Agent harness（工具调用、轨迹、self-judge 循环） | 入口未随公开版提供（内部 `scripts/`） |
-| `src/train/scaling.py` | 477 | Scaling Law 拟合与外推验证 | 入口未随公开版提供（内部 `scripts/`） |
+| `src/audit/injections.py` | 1,328 | 静默失效注入 / 变异测试，把「验证有效吗」变成检出率 | `llm audit` |
+| `src/agent/env.py` | 667 | 可验证环境 + Agent harness（工具调用、轨迹、self-judge 循环） | `llm agent` |
+| `src/train/scaling.py` | 477 | Scaling Law 拟合与外推验证 | `llm scaling` |
 
-### `llm` 子命令
+### `llm audit`：把「验证有效吗」变成数字
 
-`python -m src.cli --help` 只列**确实随仓库发布、能直接跑**的 9 条：
-`info`、`fetch`、`train`、`serve`、`sft`、`dpo`、`rlvr`、`grpo`、`records`。
-每一条的目标都在 `src/` 下，`--help` 都能正常返回；`fetch` 另需 `datasets` 与网络。
+`src/audit/gates.py` 是 25 条可执行断言（分 G0–G5 六层），`src/audit/injections.py`
+是 22 个注入算子。`llm audit` 对每个注入跑两遍——一遍在正确实现上（假警报率），
+一遍在注入后的实现上（检出率），并报「唯一捕获数」：哪条 gate 去掉就会漏检。
 
-依赖 `scripts/` 的那些实验能力（注入实验、配对检验、预算阶梯、能力曲线等）
-实现在 `src/` 里（`audit/`、`run_injection_experiment.py`、`run_capability_curve.py`），
-但**入口**绑在内部一次性脚本上，因此不在公开版 CLI 里列出——列出来只会让
-`python -m src.cli <名字>` 打印「找不到脚本」。这是有意裁剪：宁可清单短，
-也不要一个点了就必然报错的命令。
+```bash
+llm audit                              # 全部注入，结果写 runs/audit.json
+llm audit --only I1,I4,I5,I9           # 只跑指定注入
+llm audit --report runs/audit_report.md
+```
+
+检出率与假警报率必须**成对**读：一个对所有输入都报警的 gate 检出率是 100%，价值是 0。
+
+### `llm agent`：可验证环境 + harness
+
+任务是可自动判定的（多步算术、状态追踪、字符串操作），所以成功率不依赖人工或
+judge 模型。不给 `--checkpoint` 时是 dry-run，只打印任务套件：
+
+```bash
+llm agent --tasks 2
+llm agent --checkpoint runs/tiny_min/tiny_min.pt \
+          --tokenizer data/tiny_min/tokenizer.json --limit 5 --judge
+```
+
+`--judge` 打开 self-judge：模型每步自评是否该提交答案，然后与环境的客观判定对照，
+量化「judge 说完成时是否真的完成了」。注意预训练 tokenizer 只有 4 个特殊 token，
+没有 `<|system|>` 等角色标记——harness 会检测到这一点并退化为纯文本拼接，
+输出会变差，但接线仍跑得通（角色标记属于 SFT 阶段）。
+
+### `llm scaling`：拟合器本身的校准
+
+`--demo` 用已知参数的合成数据跑一遍拟合，看能不能把参数回收出来：
+
+```bash
+llm scaling --demo                    # 真值 E=1.69 alpha=0.34，回收 0.331
+llm scaling --points runs/scaling_points.json --compute-budget 1e19
+```
+
+真实数据点由 `train_scaling_point` 产出，格式是
+`{"points": [{"name", "n_params", "n_tokens", "final_loss"}, ...]}`。
 
 ## 测试
 
-原始完整仓库（含 `scripts/` 与训练产物）实测：**363 collected / 361 passed / 2 failed**。
-两条红的如实说明：
+```bash
+python -m pytest -q
+```
 
-1. `tests/test_chain_connectivity.py`——扫描「写死的 tokenizer/checkpoint 路径」时把展示
-   素材目录里的**示例路径**当成失效常量，属误判。
-2. `tests/test_mtp_cost_scaling.py::test_depth_cost_ratio_matches_one_over_l`——把 GPU
-   计时比值硬断言在 `1/L ± 60%`，而 kernel 启动开销随配置漂移，部分配置下必然越界。
+本公开版**实测 357 tests / 0 failed / 0 error**（Python 3.13 + pytest，约 160 秒；
+Triton / CUDA 用例在没有 GPU 或 triton 的环境里自动 skip）。CI 在
+Python 3.11 与 3.13 上各跑一遍（见 `.github/workflows/ci.yml`）。
 
-本公开精简版**实测 300 tests / 0 failed / 0 error**（Python 3.13 + pytest，约 160 秒；
-其中 Triton 接线用例在 CUDA 上跑，没有 GPU + triton 时自动 skip）。
+### 被跳过的测试会明确打印出来
 
-陌生人 clone 后能直接跑完，靠的是 `tests/conftest.py`：当 `scripts/` 或 `experiments/`
-目录不存在时，它会在 collection 阶段忽略依赖它们的 7 个测试文件，并在 pytest 头部打印
-被忽略的清单。这样不会被导入错误卡死；把内部目录放回来，忽略会自动失效。
+`tests/conftest.py` 在 `scripts/`（一次性实验脚本）或
+`experiments/tokenizers/vocab-32k.json`（开发期 tokenizer）不存在时，会忽略 7 个
+依赖它们的测试文件。**跳过不是静默的**：清单在测试结束后打印（`pytest_terminal_summary`），
+因为 `-q` 会压掉头部输出，只有末尾这段是靠得住的：
 
-被忽略的 7 个文件各自依赖什么，逐条说明（不是笼统的「缺目录」）：
+```
+------------------- 跳过的测试文件（可选目录缺失） -------------------
+公开版裁剪：已跳过依赖可选目录的 7 个测试文件（test_chain_connectivity.py, ...）
+```
+
+判定条件是**具体产物文件**是否存在，不是 `experiments/` 目录：`ExperimentStore`
+会 `mkdir` 建出该目录，若按目录判断，「跑过一次 `llm info`」就会让跳过静默失效。
+
+被忽略的 7 个文件各自依赖什么：
 
 | 测试文件 | 依赖 | 为什么必须跳过 |
 | --- | --- | --- |
-| `test_chain_connectivity.py` | `scripts/` + 训练产物 | 端到端跑「checkpoint → 生成」，并扫描脚本里的路径常量；两者都不在公开版 |
-| `test_mutation_harness.py` | `scripts/` | 测的是 `scripts/` 下变异测试脚本自身的失效模式（`git checkout` 恢复会抹掉未提交改动） |
-| `test_orphan_check_wiring.py` | `scripts/` | 验证孤立检查是否被接进 CI/验收链，检查对象是 `scripts/` 里的脚本 |
-| `test_injection_round2.py` | `scripts/` | 盲测第二轮（I15–I22）的注入执行与报告读取都走内部脚本 |
-| `test_paired_test.py` | `scripts/` | 配对检验的实现在 `scripts/run_paired_test.py`，`src/` 侧没有对应模块 |
-| `test_scripts_utils.py` | `scripts/` | 被它测的共享工具（`live_output`、`artifact_guard` 等）只存在于 `scripts/` |
-| `test_target_shift.py` | `experiments/tokenizers/vocab-32k.json` | 用开发期 tokenizer 复现「targets 未右移」的静默失效 |
+| `test_chain_connectivity.py` | `scripts/` + 训练产物 | 端到端跑「checkpoint → 生成」，并扫描脚本里的路径常量 |
+| `test_mutation_harness.py` | `scripts/` | 测的是变异测试脚本自身的失效模式（`git checkout` 恢复会抹掉未提交改动） |
+| `test_orphan_check_wiring.py` | `scripts/` | 验证孤立检查是否被接进验收链，检查对象是 `scripts/` 里的脚本 |
+| `test_injection_round2.py` | `scripts/` | 盲测第二轮（I15–I22）的注入执行与报告读取走内部脚本 |
+| `test_paired_test.py` | `scripts/` | 配对检验的实现在内部脚本，`src/` 侧没有对应模块 |
+| `test_scripts_utils.py` | `scripts/` | 被它测的共享工具（`live_output`、`artifact_guard`）只存在于 `scripts/` |
+| `test_target_shift.py` | `experiments/tokenizers/vocab-32k.json` | 用开发期 tokenizer 复现「targets 未右移」的失效 |
 
-注意判定条件：conftest 看的是**具体产物文件**是否存在，不是 `experiments/` 目录。
-`ExperimentStore` 会 `mkdir` 建出该目录，若按目录判断，「跑过一次 `cli info`」就会让
-跳过静默失效、随后测试缺 tokenizer 直接报错。
+把目录放回来，忽略会自动失效——不需要改任何配置。
 
-`tests/test_mtp_cost_scaling.py` 会保留运行——它不依赖内部目录，只在 GPU 上做计时
-比值断言（上表第 2 条红的来源）。
+### 覆盖范围
+
+模型/内核/数据/审计是大头：`test_moe.py`（36）、`test_transformer.py`（16）、
+`test_attention_kernels.py`（9）、`test_mla.py`（14）、`test_qk_norm.py`、
+`test_mtp*.py`、`test_dedup.py`（11）、`test_clean.py`（15）、
+`test_gates_round2_backfill.py`（54）。
+
+公开版补齐了此前没有直接单测的六个模块：`test_config.py`（14，覆盖覆盖项拒绝、
+配置指纹、语义校验）、`test_pretrain.py`（9，学习率三种调度 + 优化器参数分组）、
+`test_checkpoint.py`（8，保存/加载往返、RNG 状态、词表不一致必须报错）、
+`test_parallel.py`（9，ZeRO 四个 stage 的分片账）、`test_experiment.py`（10，
+实验库读写与 tag 过滤）、`test_serve.py`（7，真实 HTTP 端口上的路由与状态码）。
+
+写这些测试时抓到两个真 bug，已一并修掉：
+
+1. `ExperimentStore._update_index` 没把 `tags` 写进索引，而 `list(tag=...)` 只读索引
+   ⇒ `--tag` 过滤**永远返回空**（不报错，只是查不到）。旧索引现在回退读文件。
+2. `run_injection_experiment.py` 在 `--no-record` 且不给 `--report` 时引用未绑定的
+   `md_path`，默认路径必然 `NameError`。
+
+## 已知限制
+
+- **不含预训练权重**：208 MB 的 checkpoint 不入库，需自行训练（最快 24 秒）。
+- **`src/run_capability_curve.py` 仍无公开入口**：它依赖开发期 tokenizer
+  `experiments/tokenizers/vocab-32k.json` 与真实语料探针，脱离那次实验无法复现，
+  因此只保留实现与说明，不作为 `llm` 子命令列出。
+- **22 个注入多数是数据层/对象层的**，不是端到端训练级（成本原因）。它们验证 gate 的
+  判别力，不能替代训练级注入；`I6` 更是构造的计数变化量，而非端到端跑坏 BPE。
+- **评测只有自回归口径**（loss / perplexity）。LAMBADA 那组数字来自未公开的一次性编排。
+- **0.1B 的数字来自单卡 8GB**，换硬件后吞吐类指标不可直接比较，loss 类可比。
 
 ## 许可
 

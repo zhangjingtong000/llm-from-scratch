@@ -147,7 +147,7 @@ def main() -> int:
     #
     # 三个测试函数原本写成 `return ok`，于是 `main()` 可以 `sum(results)`
     # 统计通过数。但 pytest **忽略返回值**——那三个测试因此**永远显示通过**，
-    # 即使 kernel 完全算错（详见 `reports/静默失效登记册.md` 的 SF-26）。
+    # 即使 kernel 完全算错（这类「测试永远显示通过」的失效已单独登记）。
     #
     # 改成 `assert` 后函数返回 None，`sum()` 会直接 TypeError。
     # 因此这里改为逐个捕获 AssertionError：

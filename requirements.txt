@@ -3,36 +3,46 @@
 # 本文件只列出源码中**真正 import** 的包，便于快速重建环境。
 # 完整环境快照（527 个包，含全部传递依赖）见 `requirements-lock.txt`。
 #
-# 安装顺序有讲究——**torch 必须先装**。
-# 否则 `triton-windows` 的依赖声明会尝试拉取官方 `triton`
-# （Windows 上无发行版）或降级 torch，导致环境不可用。
-# 详见 `reports/环境配置.md`。
+# 安装顺序有讲究——**torch 必须先装**，而且要用 PyTorch 官方索引：
+#
+#     pip install -r requirements.txt \
+#         --extra-index-url https://download.pytorch.org/whl/cu124
+#
+# 为什么：`2.6.0+cu124` 是 PyTorch 自己的 local version 标记，
+# **默认 PyPI 上不存在**，直接 `pip install -r requirements.txt` 会报
+# `ERROR: No matching distribution found for torch==2.6.0+cu124`。
+# 所以这里写 `torch==2.6.0`（PyPI 上的正式版本），CUDA 版本由索引地址决定；
+# 想锁定 cu124 轮子就显式加 `--index-url`，否则装到的是 PyPI 默认构建。
 
 # ---------------------------------------------------------------- 核心
-torch==2.6.0+cu124
+# PyPI 上 torch==2.6.0 提供 CPU 与 cu124 两种轮子；
+# 需要 GPU 版请加 --index-url https://download.pytorch.org/whl/cu124
+torch==2.6.0
 numpy==2.2.6
 # Python 标准库 re 不支持 \p{L} 等 Unicode 属性转义，
-# 而 GPT-2 预分词正则需要它们（见 reports/环境配置.md「已踩过的坑」）
+# 而 GPT-2 预分词正则需要它们。
 regex==2026.5.9
 
-# ---------------------------------------------------------------- Triton kernel
+# ---------------------------------------------------------------- Triton kernel（可选）
 # 官方 triton 在 Windows 上**没有**发行版（pip install triton 报
-# No matching distribution found）。必须使用第三方维护的 triton-windows，
-# 且必须加 --no-deps：
+# No matching distribution found）。Windows 必须使用第三方维护的
+# triton-windows，且必须加 --no-deps：
 #
 #     pip install "triton-windows==3.2.0.post21" --no-deps
 #
-# 版本选择理由：torch 2.6.0 对应 triton 3.2.x。
-# 装更新的 3.8.x 会与 torch.compile 的内部 API 不兼容。
-triton-windows==3.2.0.post21; sys_platform == "win32"
+# 它**故意不写在本文件里**：写进来就得带 --no-deps 才能装，
+# 而 `pip install -r` 没法对单行加参数；不带 --no-deps 又会拉官方
+# triton 或降级 torch，把好不容易装好的环境弄坏。
+# Linux/macOS 上 `pip install triton==3.2.0` 即可（torch 2.6 对应 triton 3.2.x）。
+# 不装也能跑：`Attention.forward` 会自动退回手写 PyTorch 路径。
 
 # ---------------------------------------------------------------- 数据获取（可选）
 # 仅 src/data/fetch.py 用到；语料已在 data/ 下，重跑管线才需要
 datasets==5.0.1
 requests==2.32.5
 
-# ---------------------------------------------------------------- 可视化
-# scripts/plot_*.py 与 analyze_scaling.py 生成 reports/figures/
+# ---------------------------------------------------------------- 可视化（可选）
+# 画 loss 曲线与 scaling 拟合图（tools/plot_runs.py）需要
 matplotlib==3.10.8
 
 # ---------------------------------------------------------------- 测试

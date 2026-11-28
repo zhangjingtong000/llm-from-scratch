@@ -1,4 +1,22 @@
-﻿absl-py==2.4.0
+# ================================================================ 完整环境快照
+#
+# 这是开发机（RTX 4060 Laptop 8GB / Windows / Python 3.13）上 **527 个包**的
+# 完整快照，用来精确回溯「当时的环境长什么样」。它不是最小依赖清单，
+# 里面有一大堆与本项目无关的包（笔记本上还跑着别的东西）。
+#
+# 两个使用注意：
+#
+#   1. **不要直接 `pip install -r requirements-lock.txt`**。
+#      快照里的 `torch==2.6.0+cu124` 是 PyTorch 官方索引上的 local version，
+#      默认 PyPI 上没有，会报 No matching distribution found。
+#      要重建环境请用：
+#        pip install -r requirements.txt \
+#            --extra-index-url https://download.pytorch.org/whl/cu124
+#   2. 本项目真正需要的只有 `requirements.txt` 里那几行；
+#      这份快照只用于回答「某个依赖的准确版本是多少」。
+#
+# ================================================================
+absl-py==2.4.0
 accelerate==1.12.0
 aiofiles==24.1.0
 aiohappyeyeballs==2.6.1

@@ -212,7 +212,7 @@ def main():
     if ratio > 0.5 and not args.skip_quality and args.quality in ("heuristic", "both"):
         print(f"\n⚠ 语料里中日韩字符占 {ratio:.0%}，而 --quality heuristic 是英文规则"
               f"（Gopher：平均词长 3-10）。中文语料会被整批判为不合格。")
-        print(f"  中文语料请加 `--skip-quality`，或用 `--quality nsfw`（只查 NSFW）。\n")
+        print("  中文语料请加 `--skip-quality`，或用 `--quality nsfw`（只查 NSFW）。\n")
 
     report = {"input": args.input, "input_docs": len(docs), "stages": {}}
 

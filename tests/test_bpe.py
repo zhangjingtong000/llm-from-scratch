@@ -89,7 +89,7 @@ def test_save_load(tmp_path: Path) -> None:
     它之所以长期没被发现，是因为项目此前靠手工逐个跑测试，
     而 ``test_bpe.py`` 里打印 ``[PASS]`` 的前几个用例看起来都过了。
 
-    这正是引入 ``scripts/ci_local.py`` 的直接原因：
+    这正是引入「统一 CI 入口」的直接原因：
     没有统一入口时，失败会被"顺序执行到一半就以为跑完了"掩盖。
     """
     tok = BPETokenizer(special_tokens=SPECIAL)

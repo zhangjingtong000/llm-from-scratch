@@ -43,6 +43,12 @@
 
 用法::
 
+    llm audit                                  # 全部注入，结果写 runs/audit.json
+    llm audit --only I1,I4,I5                  # 只跑指定注入
+    llm audit --report runs/audit_report.md    # 同时渲染 markdown 报告
+
+也可以不经 `llm`，直接跑脚本::
+
     python src/run_injection_experiment.py
     python src/run_injection_experiment.py --only I1,I4,I5
 """
@@ -73,12 +79,11 @@ def assert_not_archive(path: Path) -> None:
 
     ## 为什么需要一道硬守卫
 
-    归档的 91 份是冻结的历史原件，有逐字节校验
-    （归档完整性校验脚本的 A4 项，脚本未随仓库提供）。
+    归档目录（若存在）放的是冻结的历史原件，有逐字节校验。
 
     这个脚本原先固定重写归档目录下的那份报告，
-    于是每跑一次就破坏一次归档——**而检查一直都在**，
-    只是它跑在脚本之后：检查能发现破坏，却拦不住破坏。
+    于是每跑一次就破坏一次归档——**而校验一直都在**，
+    只是它跑在脚本之后：校验能发现破坏，却拦不住破坏。
 
     「默认不写报告」降低了概率，但拦不住显式传
     `--report reports/archive/xxx.md`。所以这里直接拒绝。
@@ -90,23 +95,16 @@ def assert_not_archive(path: Path) -> None:
         return
     raise SystemExit(
         f"拒绝把报告写进归档目录：{path}\n"
-        f"归档是冻结的历史原件（见 verify_archive_integrity.py 的 A4），"
-        f"请换一个路径。"
+        f"归档是冻结的历史原件，请换一个路径（例如 runs/audit_report.md）。"
     )
 
 
 def render_markdown(d: dict) -> str:
     """生成中文报告。
 
-    ## 状态标记必须由生成器自己写，否则会与 organize_docs 互相覆盖
-
-    实测踩过：`organize_docs.py` 会给每份文档插入
-    ``<!-- doc-status -->`` 块与状态行；而本函数从头拼字符串、
-    不含这一段 —— 于是每次跑完注入实验，状态标记就被抹掉了，
-    文档地图里这份报告的类别信息随之消失。
-
-    两个脚本**互相覆盖**是一个稳定的循环，不会自己收敛。
-    修法是让生成器自己带上与 organize_docs 格式一致的标记。
+    报告是**纯函数输出**：同样的结果字典渲染出逐字节相同的 markdown。
+    这样它可以被差别比对（diff），也就能被当作回归基线——
+    结果变了报告才该变，报告变了必须能指出是哪一格变了。
     """
     A = d["aggregate"]
     L = [
@@ -120,8 +118,8 @@ def render_markdown(d: dict) -> str:
         f"假警报率 {A['false_alarm_rate']:.1%}",
         "",
         "> 本文件由 `src/run_injection_experiment.py` 自动生成，请勿手工编辑。",
-        "> 数据：`experiments/injection_experiment.json`。",
-        "> 配套：静默失效登记册（案例集，未随仓库提供）、`src/audit/gates.py`（检测器）。",
+        "> 数据：`runs/audit.json`（默认输出路径）。",
+        "> 配套：`src/audit/gates.py`（检测器）、`src/audit/injections.py`（注入算子）。",
         "",
         "---",
         "",
@@ -266,10 +264,10 @@ def render_markdown(d: dict) -> str:
         "",
         "## 六、复现",
         "",
-        "```powershell",
-        "python src/run_injection_experiment.py",
-        "# 只跑指定注入",
-        "python src/run_injection_experiment.py --only I1,I4,I5,I9",
+        "```bash",
+        "llm audit                        # 全部注入，写到 runs/audit.json",
+        "llm audit --only I1,I4,I5,I9     # 只跑指定注入",
+        "llm audit --report runs/audit_report.md   # 同时渲染本报告",
         "```",
         "",
     ]
@@ -279,11 +277,13 @@ def render_markdown(d: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description="静默失效注入实验")
     ap.add_argument("--only", default="", help="逗号分隔的注入 ID，默认全部")
-    ap.add_argument("--out", default="experiments/injection_experiment.json")
-    ap.add_argument("--no-record", action="store_true")
+    ap.add_argument("--out", default="runs/audit.json",
+                    help="结果 json 输出路径（默认 runs/audit.json）")
+    ap.add_argument("--no-record", action="store_true",
+                    help="不写实验记录（默认写 experiments/ 下的实验库）")
     ap.add_argument("--report", default="",
                     help="把 markdown 报告写到该路径；"
-                         "默认不写（归档里的那份是冻结快照）")
+                         "默认只打印摘要，不写报告文件")
     args = ap.parse_args()
 
     only = [x.strip() for x in args.only.split(",") if x.strip()] or None
@@ -503,6 +503,7 @@ def main() -> int:
     # 后者是硬约束（归档的价值就在于它是当时的样子），所以改成：
     # **默认不写报告文件**；需要新的渲染时显式传 `--report <路径>`，
     # 写到 archive/ 之外。归档那份保持冻结。
+    md_path: Path | None = None
     if args.report:
         md_path = Path(args.report)
         if not md_path.is_absolute():
@@ -547,7 +548,8 @@ def main() -> int:
                 f"falsealarm_{key}": float(s["n_false_alarms"]),
             })
         exp.artifact("json", str(out))
-        exp.artifact("report", str(md_path))
+        if md_path is not None:
+            exp.artifact("report", str(md_path))
         exp.conclude(
             f"{aggregate['n_silent']} 个静默注入中检出 {aggregate['n_detected']} 个"
             f"（{aggregate['detection_rate']:.1%}），"

@@ -326,6 +326,10 @@ class ExperimentStore:
             "hypothesis": exp.hypothesis,
             "conclusion": exp.conclusion,
             "n_metrics": len(exp.metrics),
+            # tags 必须进索引：`list(tag=...)` 只读索引，不读文件。
+            # 早期版本漏了这一项，于是 `--tag` 过滤**永远返回空**——
+            # 不是报错，是「查不到」。这正是本仓库反复讲的那类静默失效。
+            "tags": list(exp.tags),
             "path": str(path),
         })
         self.index_path.write_text(
@@ -343,7 +347,21 @@ class ExperimentStore:
         if module:
             index = [e for e in index if e["module"] == module]
         if tag:
-            index = [e for e in index if tag in e.get("tags", [])]
+            # 旧索引条目可能没有 tags 字段（见 `_update_index` 的说明）：
+            # 此时回退读实验文件，避免「过滤永远为空」。
+            matched: list[dict[str, Any]] = []
+            for e in index:
+                tags = e.get("tags")
+                if tags is None:
+                    try:
+                        tags = json.loads(
+                            Path(e["path"]).read_text(encoding="utf-8")
+                        ).get("tags", [])
+                    except (KeyError, OSError, json.JSONDecodeError):
+                        tags = []
+                if tag in tags:
+                    matched.append(e)
+            index = matched
         return index
 
     def load(self, exp_id: str) -> Experiment | None:

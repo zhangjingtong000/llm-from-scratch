@@ -519,6 +519,14 @@ class AgentHarness:
         self.cfg = config
         self.device = device
         self.special = tok.special_to_id
+        # 角色标记不是所有 tokenizer 都有：
+        # `tools/prepare_corpus.py` 只写前 4 个特殊 token（预训练语料没有对话
+        # 角色），SFT 用的 <|system|>/<|user|>/<|assistant|> 才 7 个。
+        # 用预训练 tokenizer 直接跑 harness 会 KeyError，所以这里探测并降级——
+        # 降级路径的输出质量会差（没有角色边界），但接线必须能跑通。
+        self.has_role_tokens = all(
+            k in self.special for k in ("<|system|>", "<|user|>", "<|assistant|>"))
+        self._bos = self.special.get("<|bos|>")
 
     def _generate(self, prompt_ids: list[int], max_new: int,
                   temperature: float) -> str:
@@ -558,10 +566,17 @@ class AgentHarness:
         return self.tok.decode(gen_ids)
 
     def _actor_prompt(self, observation: str) -> list[int]:
-        """构造 actor 的输入。"""
+        """构造 actor 的输入。
+
+        有角色标记时用 chat 格式；没有时退化为纯文本（bos + 文本）。
+        降级不影响「环境判定成功」的客观性，只影响模型能读懂的上下文结构。
+        """
         text = (f"You are an agent solving a task step by step.\n"
                 f"{observation}\n\n"
                 f"Your action:")
+        if not self.has_role_tokens:
+            ids = self.tok.encode(text)
+            return ([self._bos] if self._bos is not None else []) + ids
         return ([self.special["<|system|>"]]
                 + self.tok.encode("You are a helpful agent.")
                 + [self.special["<|user|>"]]
@@ -569,10 +584,13 @@ class AgentHarness:
                 + [self.special["<|assistant|>"]])
 
     def _judge_prompt(self, task: str, observation: str) -> list[int]:
-        """构造 judge 的输入。"""
+        """构造 judge 的输入（无角色标记时同样退化）。"""
         text = self.cfg.judge_prompt_template.format(
             task=task, observation=observation
         )
+        if not self.has_role_tokens:
+            ids = self.tok.encode(text)
+            return ([self._bos] if self._bos is not None else []) + ids
         return ([self.special["<|user|>"]]
                 + self.tok.encode(text)
                 + [self.special["<|assistant|>"]])
@@ -665,3 +683,179 @@ class AgentHarness:
 
         ep.elapsed_sec = time.perf_counter() - t0
         return ep
+
+
+# ================================================================ CLI
+#
+# 环境与 harness 都实现了，需要一个能跑的入口，否则它们只是库代码。
+#
+# 两种模式：
+#
+#   无 --checkpoint : **dry-run**。只生成任务套件并打印，不碰模型。
+#                     用途是确认任务生成器与渲染逻辑正确，几秒跑完。
+#   有 --checkpoint : 真跑 episode。需要先训练出 checkpoint
+#                     （`bash tools/train_min.sh` 约 24 秒产出一个）。
+
+def _pick_device(requested: str) -> str:
+    import torch
+
+    if requested == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if requested == "cuda" and not torch.cuda.is_available():
+        raise SystemExit("--device cuda 但当前环境 CUDA 不可用")
+    return requested
+
+
+def _print_task_suite(tasks: list[dict], n_show: int = 6) -> None:
+    print(f"任务套件 {len(tasks)} 条")
+    by_type: dict[str, int] = {}
+    for t in tasks:
+        by_type[t["task_type"]] = by_type.get(t["task_type"], 0) + 1
+    for k, v in sorted(by_type.items()):
+        print(f"  {k:<22} {v:>4}")
+    print()
+    for t in tasks[:n_show]:
+        print(f"  [{t['task_id']}] {t['task_type']}")
+        print(f"    题目：{t['prompt']}")
+        print(f"    答案：{t['answer']}")
+    if len(tasks) > n_show:
+        print(f"  ... 其余 {len(tasks) - n_show} 条省略")
+
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+    import json
+
+    ap = argparse.ArgumentParser(
+        prog="llm agent",
+        description="可验证环境 + Agent harness（工具调用 / 轨迹 / self-judge）",
+    )
+    ap.add_argument("--tasks", type=int, default=5,
+                    help="每类任务生成多少个（默认 5）")
+    ap.add_argument("--types", default="",
+                    help="逗号分隔的任务类型，默认全部："
+                         "multistep_arithmetic,state_tracking,string_ops")
+    ap.add_argument("--checkpoint", default="",
+                    help="预训练 checkpoint；不给则只做 dry-run（不碰模型）")
+    ap.add_argument("--tokenizer", default="",
+                    help="tokenizer JSON（给了 checkpoint 时必需）")
+    ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
+    ap.add_argument("--max-steps", type=int, default=4,
+                    help="单个 episode 的最大步数（默认 4）")
+    ap.add_argument("--max-new-tokens", type=int, default=32,
+                    help="每步生成多少 token（默认 32）")
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="0 = 贪心（可复现），>0 = 采样")
+    ap.add_argument("--judge", action="store_true",
+                    help="启用 self-judge（每步后让模型自评是否该提交）")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="只跑前 N 个 episode（0 = 全部）")
+    ap.add_argument("--out", default="", help="结果 JSON 输出路径")
+    args = ap.parse_args(argv)
+
+    types = [t.strip() for t in args.types.split(",") if t.strip()] or None
+    tasks = build_task_suite(n_per_type=args.tasks, types=types)
+
+    print("=" * 78)
+    print("可验证环境 + Agent Harness")
+    print("=" * 78)
+
+    if not args.checkpoint:
+        # ---- dry-run
+        _print_task_suite(tasks)
+        print()
+        print("dry-run：未给 --checkpoint，只验证任务生成器。")
+        print("真跑需要 checkpoint，例如：")
+        print("  bash tools/train_min.sh")
+        print("  llm agent --checkpoint runs/tiny_min/tiny_min.pt \\")
+        print("            --tokenizer data/tiny_min/tokenizer.json --limit 5")
+        return 0
+
+    # ---- 真跑
+    if not args.tokenizer:
+        raise SystemExit("给了 --checkpoint 就必须同时给 --tokenizer")
+    from train.checkpoint import load_pretrained
+
+    device = _pick_device(args.device)
+    model, tok, meta = load_pretrained(
+        args.checkpoint, tokenizer_path=args.tokenizer,
+        device=device, strict=False, verbose=True,
+    )
+    if tok is None:
+        raise SystemExit("tokenizer 加载失败")
+    model.eval()
+
+    cfg = HarnessConfig(
+        max_steps=args.max_steps,
+        max_new_tokens=args.max_new_tokens,
+        temperature=args.temperature,
+        enable_judge=args.judge,
+    )
+    harness = AgentHarness(model, tok, cfg, device=device)
+
+    episodes = tasks[:args.limit] if args.limit > 0 else tasks
+    print(f"模型 step={meta.get('step')}  device={device}  "
+          f"self-judge={'开' if args.judge else '关'}")
+    if not harness.has_role_tokens:
+        print("  [注意] 该 tokenizer 不含 <|system|>/<|user|>/<|assistant|>，"
+              "prompt 按纯文本拼接")
+        print("         （预训练 tokenizer 只有 4 个特殊 token；"
+              "角色标记属于 SFT 阶段）")
+    print(f"开始跑 {len(episodes)} 个 episode（max_steps={cfg.max_steps}）")
+    print()
+
+    results: list[dict] = []
+    t0 = time.perf_counter()
+    for i, task in enumerate(episodes, 1):
+        ep = harness.run_episode(task)
+        d = ep.to_dict()
+        results.append(d)
+        mark = "✓" if ep.success else "✗"
+        err = f"  [{ep.error}]" if ep.error else ""
+        print(f"  {i:>3}/{len(episodes)} {mark} {ep.task_id:<14} "
+              f"{ep.task_type:<22} steps={ep.n_steps}  "
+              f"{ep.elapsed_sec:.2f}s{err}")
+
+    n_ok = sum(1 for r in results if r["success"])
+    n_err = sum(1 for r in results if r["error"])
+    print()
+    print(f"[汇总] 成功率 {n_ok}/{len(results)} "
+          f"= {n_ok / max(len(results), 1):.1%}")
+    print(f"       平均步数 "
+          f"{sum(r['n_steps'] for r in results) / max(len(results), 1):.2f}"
+          f"  错误 {n_err}  总耗时 {time.perf_counter() - t0:.1f}s")
+    if args.judge:
+        miss = sum(1 for r in results if r["judge_missed_done"])
+        early = sum(1 for r in results if r["judge_stopped_early"])
+        print(f"       self-judge：漏判完成 {miss}  提前终止 {early}")
+
+    # 显存峰值不在这里报：eval 路径不用 backward，峰值无意义。
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "config": {
+                "checkpoint": args.checkpoint,
+                "n_tasks": len(results),
+                "max_steps": cfg.max_steps,
+                "temperature": cfg.temperature,
+                "enable_judge": cfg.enable_judge,
+                "device": device,
+            },
+            "summary": {
+                "n_episodes": len(results),
+                "n_success": n_ok,
+                "success_rate": n_ok / max(len(results), 1),
+                "n_error": n_err,
+            },
+            "episodes": results,
+        }
+        out_path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+        print(f"[写入] {out_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

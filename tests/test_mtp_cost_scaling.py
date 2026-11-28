@@ -133,7 +133,7 @@ def test_ratio_drops_at_least_2x_from_4_to_12_layers():
 
     实测在本测试的配置（d=192、d_ff=512、max_seq_len=128）下，
     4 层是 **0.175**、12 层是 **0.093**，只降了 **1.89×**；
-    而 `scripts/probe_mtp_cost_scaling.py` 在另一组配置
+    而同一套探针在另一组配置
     （max_seq_len=512）下测得 4 层 0.304、12 层 0.097，降 3.1×。
 
     **比值依赖配置，不是纯粹的 `1/L`。** 原因：主干的前向成本里

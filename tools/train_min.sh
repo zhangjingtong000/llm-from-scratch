@@ -32,6 +32,21 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 解释器探测：WSL / Debian / Ubuntu 上通常只有 `python3`，没有 `python`。
+# 直接写 `python` 会得到 "command not found"，而脚本开头就 set -e 退出。
+# 优先 python3，回退 python；PYTHON 环境变量可显式覆盖。
+if [ -n "${PYTHON:-}" ]; then
+  PY="$PYTHON"
+elif command -v python3 >/dev/null 2>&1; then
+  PY=python3
+elif command -v python >/dev/null 2>&1; then
+  PY=python
+else
+  echo "错误：找不到 python3 或 python。请先安装 Python 3.11+。" >&2
+  exit 1
+fi
+echo "[信息] 使用解释器：$PY ($("$PY" --version 2>&1))"
+
 STEPS="${STEPS:-20}"
 TOKENS="${TOKENS:-2000000}"
 SEQ_LEN="${SEQ_LEN:-256}"
@@ -48,7 +63,7 @@ mkdir -p "$DATA_DIR"
 # 几百字的演示语料：足够稳定地训练一个小词表 BPE，也足够讲清「下一步预测」
 # 这件事；真正训练请换成自己的语料（脚本支持 .txt / .jsonl / .json）。
 if [ ! -f "$DATA_DIR/corpus.txt" ]; then
-  python - "$DATA_DIR/corpus.txt" <<'PY'
+  "$PY" - "$DATA_DIR/corpus.txt" <<'PY'
 import sys, pathlib
 
 corpus = """从零实现一个大语言模型，需要先解决三件事：分词、数据、训练循环。
@@ -71,7 +86,7 @@ print(f"[语料] 写入 {sys.argv[1]}")
 PY
 fi
 
-python tools/prepare_corpus.py \
+"$PY" tools/prepare_corpus.py \
   --input "$DATA_DIR/corpus.txt" \
   --out-dir "$DATA_DIR" \
   --prefix train \
@@ -83,12 +98,12 @@ python tools/prepare_corpus.py \
   --seq-len "$SEQ_LEN"
 
 # 模型词表必须与 tokenizer 实际词表一致（否则 embedding 里有永远用不到的 id）
-ACTUAL_VOCAB="$(python -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['vocab_size'])" "$DATA_DIR/tokenizer.json")"
+ACTUAL_VOCAB="$("$PY" -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['vocab_size'])" "$DATA_DIR/tokenizer.json")"
 echo "[信息] tokenizer 实际词表 = $ACTUAL_VOCAB"
 
 echo
 echo "=== 2/3 训练 $STEPS 步：preset=$PRESET ==="
-python src/train/pretrain.py \
+"$PY" src/train/pretrain.py \
   --data-dir "$DATA_DIR" \
   --data-prefix train \
   --preset "$PRESET" \
@@ -105,7 +120,7 @@ python src/train/pretrain.py \
 
 echo
 echo "=== 3/3 评测：$OUT_DIR/tiny_min.pt on $DATA_DIR (prefix=val) ==="
-python tools/eval.py \
+"$PY" tools/eval.py \
   --checkpoint "$OUT_DIR/tiny_min.pt" \
   --data-dir "$DATA_DIR" \
   --prefix val \
@@ -117,6 +132,6 @@ python tools/eval.py \
 
 echo
 echo "完成。后续命令："
-echo "  续训： python src/train/pretrain.py --data-dir $DATA_DIR --resume-from $OUT_DIR/tiny_min.pt ..."
-echo "  换语料：python tools/prepare_corpus.py --input your.txt --out-dir $DATA_DIR ..."
-echo "  再评测：python tools/eval.py --checkpoint $OUT_DIR/tiny_min.pt --data-dir $DATA_DIR --prefix val"
+echo "  续训： $PY src/train/pretrain.py --data-dir $DATA_DIR --resume-from $OUT_DIR/tiny_min.pt ..."
+echo "  换语料：$PY tools/prepare_corpus.py --input your.txt --out-dir $DATA_DIR ..."
+echo "  再评测：$PY tools/eval.py --checkpoint $OUT_DIR/tiny_min.pt --data-dir $DATA_DIR --prefix val"

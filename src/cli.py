@@ -2,10 +2,9 @@
 
 ## 为什么需要它
 
-在它之前，项目的操作入口散落在三层：
+在它之前，项目的操作入口散落在两层：
 
-  - `scripts/` 下的一次性实验脚本，每个自带 argparse，参数风格不统一
-  - `src/` 下 6 个模块带 `if __name__ == "__main__"`，各写各的
+  - `src/` 下多个模块带 `if __name__ == "__main__"`，各写各的 argparse
   - 实验记录只能靠 `src/experiment.py` 用 `--report` 查
 
 结果是**没有一个地方能回答「这个项目能做什么」**。
@@ -14,27 +13,21 @@
 ## 设计原则
 
 **一、只做分发，不重写逻辑。**
-每个子命令都调用已存在的模块函数或脚本，不复制实现。
+每个子命令都调用已存在的模块 `main()`，不复制实现。
 这样入口与实现永远一致；改实现不必改两处。
 
 **二、子命令按「用户想做什么」命名，而不是按代码结构。**
-是 `train` / `generate` / `evaluate` / `audit`，
-不是 `pretrain` / `sampling` / `metrics` / `gates`。
+是 `train` / `serve` / `audit`，不是 `pretrain` / `http_server` / `gates`。
 
 **三、没有实现的能力不列出来。**
 宁可清单短，也不要一个点了就报错的命令。
-
-之前这里列过 49 个子命令，其中 40 个转调 `scripts/` 下的一次性实验脚本。
-`scripts/` 不在公开仓库里，于是它们全部会在运行时打印
-「找不到脚本: scripts/xxx.py」——清单本身在撒谎。公开版因此只保留
-**确实能跑** 的 9 条；依赖 `scripts/` 的实验能力在内部仓库里仍可用，
-但不在这里列出（原因见 README「测试」一节）。
+`COMMANDS` 里的每一条目标都在 `src/` 下，`llm <子命令> --help` 都能返回。
 
 用法::
 
-    python -m src.cli                 # 列出全部子命令
-    python -m src.cli info            # 项目体检：环境 / 数据 / 模型 / 记录
-    python -m src.cli train --help    # 某个子命令的帮助
+    llm                               # 列出全部子命令
+    llm info                          # 项目体检：环境 / 数据 / 模型 / 记录
+    llm train --help                  # 某个子命令的帮助
 """
 
 from __future__ import annotations
@@ -79,6 +72,11 @@ COMMANDS: dict[str, tuple[str, list[str]]] = {
     "rlvr": ("可验证奖励的拒绝采样微调", []),
     "grpo": ("组相对策略优化", []),
 
+    # ---- 实验与研究能力
+    "audit": ("静默失效注入实验：gate 检出率 / 假警报率 / 唯一捕获数", []),
+    "agent": ("可验证环境 + Agent harness（工具调用 / 轨迹 / self-judge）", []),
+    "scaling": ("Scaling Law 拟合、外推验证与最优算力分配", []),
+
     # ---- 实验库
     "records": ("查看实验库（summary / negative / decisions / cost）", []),
 }
@@ -88,8 +86,9 @@ def _run_script(rel: str, rest: list[str]) -> int:
     """以子进程方式调用一个脚本（保留它自己的 argparse）。"""
     path = _ROOT / rel
     if not path.exists():
-        # 保留后门：内部仓库有 scripts/ 时这里仍会执行；公开版不会列出
-        # 依赖它的命令，所以正常路径上走不到这一行。
+        # 正常安装下走不到这里：注册表里每一项都随仓库发布。
+        # 这里**不静默跳过**——入口缺失必须表现为非零退出码，
+        # 否则「命令跑完了但什么都没做」就是一次静默失效。
         print(f"找不到脚本: {rel}", file=sys.stderr)
         return 2
     return subprocess.call([sys.executable, str(path), *rest])
@@ -249,6 +248,18 @@ def cmd_records(rest: list[str]) -> int:
     return _run_script("src/experiment.py", rest)
 
 
+def cmd_audit(rest: list[str]) -> int:
+    return _run_script("src/run_injection_experiment.py", rest)
+
+
+def cmd_agent(rest: list[str]) -> int:
+    return _run_script("src/agent/env.py", rest)
+
+
+def cmd_scaling(rest: list[str]) -> int:
+    return _run_script("src/train/scaling.py", rest)
+
+
 HANDLERS = {
     "info": cmd_info,
     "fetch": cmd_fetch,
@@ -258,6 +269,9 @@ HANDLERS = {
     "dpo": cmd_dpo,
     "rlvr": cmd_rlvr,
     "grpo": cmd_grpo,
+    "audit": cmd_audit,
+    "agent": cmd_agent,
+    "scaling": cmd_scaling,
     "records": cmd_records,
 }
 
@@ -269,10 +283,13 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
-            "  python -m src.cli info\n"
-            "  python -m src.cli train --config configs/pretrain_0.1b.json\n"
-            "  python -m src.cli serve --checkpoint runs/demo/tiny_min.pt\n"
-            "  python -m src.cli records --report summary\n"
+            "  llm info\n"
+            "  llm train --config configs/pretrain_0.1b.json\n"
+            "  llm serve --checkpoint runs/demo/tiny_min.pt\n"
+            "  llm audit                       # 静默失效注入：检出率 / 假警报率\n"
+            "  llm agent --tasks 2             # dry-run：打印可验证任务套件\n"
+            "  llm scaling --demo              # 校准拟合器（合成数据）\n"
+            "  llm records --report summary\n"
         ),
     )
     ap.add_argument("command", nargs="?", help="子命令；省略则列出全部")
@@ -290,6 +307,7 @@ def print_catalog() -> None:
         ("数据", ["fetch"]),
         ("模型", ["train", "serve"]),
         ("后训练", ["sft", "dpo", "rlvr", "grpo"]),
+        ("实验与研究", ["audit", "agent", "scaling"]),
         ("实验库", ["records"]),
     ]
     for title, keys in groups:
@@ -300,8 +318,8 @@ def print_catalog() -> None:
             desc = COMMANDS[k][0]
             print(f"  {k:<12} {desc}")
     print("\n" + "-" * 78)
-    print("用法： python -m src.cli <子命令> [参数...]")
-    print("帮助： python -m src.cli <子命令> --help")
+    print("用法： llm <子命令> [参数...]")
+    print("帮助： llm <子命令> --help")
     print("说明： 只列出确实随仓库发布、能直接跑的子命令。")
     print("=" * 78)
 

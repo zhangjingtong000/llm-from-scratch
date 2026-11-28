@@ -346,7 +346,7 @@ def sample_responses(
     # 于是第一个生成 token 完全基于 pad 位置，与 prompt 无关；
     # 之后虽然 pad 已进 KV cache，但第一个 token 已经错了。
     #
-    # 实测证据（scripts/verify_sampling_padding_bug.py）：
+    # 实测证据（下面三条由一次对照实验记录，本仓库不含该实验脚本）：
     #
     #   1. `1 + 0 =` 的 P(答案) 从 0.52524 掉到 0.01124（**47 倍**）
     #   2. 同一个 `3 + 5 =`：单独成批时 top-1 = ``'3'``（正确），

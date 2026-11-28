@@ -220,7 +220,7 @@ class TestNoHardcodedAbsolutePaths:
 
     @pytest.fixture(scope="class")
     def scanned(self) -> list[tuple[str, int]]:
-        """扫描 scripts/ 下真实的**字符串字面量**，返回 (文件名, 行号)。"""
+        """扫描实验脚本目录下真实的**字符串字面量**，返回 (文件名, 行号)。"""
         import ast
 
         out: list[tuple[str, int]] = []

@@ -299,8 +299,8 @@ def compute_completion_log_probs(
 
     ## 为什么这里可以安全地右 padding
 
-    生成时右 padding 是致命的（`logits[:, -1]` 会取到 pad 位置，
-    见 `scripts/verify_sampling_padding_bug.py`）。但**算 log-prob 不同**：
+    生成时右 padding 是致命的（`logits[:, -1]` 会取到 pad 位置）。
+    但**算 log-prob 不同**：
     因果 mask 保证 `logits[j]` 只依赖 `x[0..j]`，
     所以右侧的 pad 不会污染任何真实位置的输出。
 
