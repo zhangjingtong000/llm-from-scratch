@@ -66,6 +66,7 @@ sys.path.insert(0, str(_SCRIPT_DIR.parent / "src"))
 
 from audit.gates import GATE_DESCRIPTIONS, GateResult  # noqa: E402
 from audit.injections import (  # noqa: E402
+    BUILDERS,
     RECHECK_CHECKS,
     RECHECK_CHECKS_ROUND2,
     build_all,
@@ -287,6 +288,19 @@ def main() -> int:
     args = ap.parse_args()
 
     only = [x.strip() for x in args.only.split(",") if x.strip()] or None
+
+    # ---- 非法 ID 必须在**跑之前**报错
+    #
+    # 原实现把 `--only` 当过滤器用：拼错的 ID 谁都不匹配，于是构造出 0 个注入，
+    # 汇总打印「注入总数 0、检出率 0.0% (0/0)」并 exit 0 ——
+    # 一个失败的调用看起来像一次成功的空实验。这正是本脚本要审计的那类静默失效。
+    if only is not None:
+        known = [key for key, _ in BUILDERS]
+        unknown = [x for x in only if x not in known]
+        if unknown:
+            print(f"未知注入 ID: {', '.join(unknown)}", file=sys.stderr)
+            print(f"可用 ID: {', '.join(known)}", file=sys.stderr)
+            return 2
 
     print("=" * 96)
     print("静默失效注入实验")

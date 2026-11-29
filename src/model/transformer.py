@@ -269,7 +269,7 @@ class ModelConfig:
     #
     # 默认保持 "fp32" 是为了让新实验与项目已发表的数字**可比**——
     # 改默认值本身不会报错，但会让跨实验的 loss 对照悄悄失去意义。
-    # 两种模式的实测差异由开发期的基准脚本测得（未随仓库提供）。
+    # 两种模式的实测差异由开发期的基准脚本测得（未随仓库发布，见 docs/design-notes.md §7）。
     residual_dtype: str = "fp32"
 
     # ---- Triton FlashAttention 的接入开关与阈值
@@ -2348,7 +2348,7 @@ class Transformer(nn.Module):
         历史上的实例：``SFTDataset.get_batch`` 与 ``train_rlvr`` 都漏掉了移位，
         使 ``sft-decladd.pt`` 的未右移损失降到 0.000001、
         「复制输入」比例达 100%，而推理时输出退化为同一 token 的无限重复。
-        诊断用开发期的一次性脚本（未随仓库提供），
+        诊断用开发期的一次性脚本（未随仓库发布，见 docs/design-notes.md §7），
         回归测试见 ``tests/test_target_shift.py``。
 
         正确做法参见 ``TokenDataset.get_batch``：

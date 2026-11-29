@@ -976,7 +976,8 @@ def gate_g0_eval_disjoint(
     > 也就不会有人问「还有哪一类没检查」。**
 
     注意：本函数只做**索引级**判断。真实场景要按文档内容做
-    n-gram 或 hash 比对——由开发期的 overlap 检查脚本完成（未随仓库提供）。
+    n-gram 或 hash 比对——由开发期的 overlap 检查脚本完成（未随仓库发布，
+    见 docs/design-notes.md §7）。
     """
     a = {int(x) for x in train_ids}
     b = {int(x) for x in eval_ids}
@@ -1045,7 +1046,7 @@ def gate_g5_metric_independence(
         一致率 = P( argmax q == argmax p )    ← 只看两个分布的**众数**
         α      = Σ_x min(p(x), q(x))          ← 看 p 与 q 的**整个形状**
 
-    开发期的检出率假说探针脚本（未随仓库提供）构造出反例：
+    开发期的检出率假说探针脚本（未随仓库发布，见 docs/design-notes.md §7）构造出反例：
     一致率恒为 1 时 α 的跨度可达 **0.8557**；
     「错过众数但分布接近」的 α 反超「命中众数但分布差」**12 倍**
     （0.9764 vs 0.0790）。

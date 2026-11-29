@@ -20,7 +20,8 @@
     sft-decladd.pt   未右移损失 0.000001   复制输入比例 100.0%
     基座              未右移损失 10.2195    复制输入比例   0.0%
 
-（一次对照实验的实测记录）
+（一次对照实验的实测记录；产生它的诊断脚本未随仓库发布，
+见 `docs/design-notes.md` §7。本文件不依赖那份记录，它靠自己构造的数据断言约定。）
 
 这类 bug 不会被任何形状断言捕捉，只能靠**语义测试**防住 —— 就是本文件。
 """
@@ -37,22 +38,39 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from data.token_dataset import TokenDataset, write_token_shards  # noqa: E402
+from paths import SPECIAL_TOKENS  # noqa: E402
 from posttrain.sft import SFTDataset, SFTExample, format_conversation  # noqa: E402
 from tokenizer.bpe import BPETokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-TOK_PATH = ROOT / "experiments" / "tokenizers" / "vocab-32k.json"
+
+# 不依赖未发布的 `experiments/tokenizers/vocab-32k.json`：
+# 在本文件里现场训一个小 tokenizer（几百字语料，毫秒级）。
+# 这些测试只关心「移位约定」，与词表大小无关，所以自造词表反而更独立。
+_CORPUS = "\n".join([
+    "从零实现一个大语言模型，需要先解决三件事：分词、数据、训练循环。",
+    "Tokenizer 采用 byte-level BPE，把 UTF-8 字节当作初始字母表。",
+    "训练数据被切成固定长度的块，每块右移一位作为目标。",
+    "Transformer 由多头注意力、前馈网络、残差连接与归一化组成。",
+    "预训练使用交叉熵损失，配合 AdamW 与余弦退火。",
+    "3 + 5 = 8",
+    "7 + 2 = 9",
+    "0 + 1 = 1",
+    "1 + 1 = 2",
+    "The quick brown fox jumps over the lazy dog.",
+    "A language model predicts the next token given previous tokens.",
+] * 4)
 
 _TOK: BPETokenizer | None = None
 
 
 def _tok() -> BPETokenizer:
-    """懒加载 tokenizer（避免每个测试重复读盘）。"""
+    """懒训练一个小 tokenizer（避免每个测试重复训练）。"""
     global _TOK
     if _TOK is None:
-        if not TOK_PATH.exists():
-            raise FileNotFoundError(f"缺少 tokenizer: {TOK_PATH}")
-        _TOK = BPETokenizer.load(str(TOK_PATH))
+        tok = BPETokenizer(special_tokens=SPECIAL_TOKENS)
+        tok.train(_CORPUS, vocab_size=512, verbose=False)
+        _TOK = tok
     return _TOK
 
 

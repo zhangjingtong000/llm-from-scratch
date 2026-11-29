@@ -105,21 +105,37 @@ PYTHON=python bash tools/train_min.sh
 之前用 `pytest.importorskip("triton")` 跳过，不会在收集阶段崩掉整个套件；没有 CUDA 时
 同样跳过。
 
-`tests/conftest.py` 在 `scripts/` 或 `experiments/tokenizers/vocab-32k.json` 不存在时，
-忽略 7 个依赖它们的测试文件（`test_chain_connectivity.py`、`test_injection_round2.py`、
-`test_mutation_harness.py`、`test_orphan_check_wiring.py`、`test_paired_test.py`、
-`test_scripts_utils.py`、`test_target_shift.py`）。跳过不静默：清单在测试结束后由
-`pytest_terminal_summary` 打印，因为 `-q` 会压掉头部输出，末尾这段才靠得住。
-
-判定条件是具体产物文件是否存在，不是 `experiments/` 目录：`ExperimentStore` 会 `mkdir`
-建出该目录，若按目录判断，「跑过一次 `llm info`」就会让跳过静默失效。把目录放回来，
-忽略自动失效，不需要改配置。
+除此之外 `tests/` 下的文件都随仓库发布、都参与默认收集。仓库里**不存在**
+「提交了测试文件、但依赖的开发期目录没发布」这类死代码：早期有 7 个测试文件
+依赖未发布的 `scripts/` 与 `experiments/tokenizers/vocab-32k.json`，已随该目录
+一起删除，不再用 `conftest.py` 做条件忽略。
 
 ## 6. 数字口径
 
-- 源码行数用 `wc -l` 口径（按换行符计），`src/` 21,250 行 / 40 个 Python 文件，
-  `tests/` 9,536 行 / 36 个文件。
+- 源码行数用 `wc -l` 口径（按换行符计），`src/` 21,271 行 / 40 个 Python 文件，
+  `tests/` 8,165 行 / 29 个文件。
 - 参数量由 `Transformer(...)` 的 `sum(p.numel() for p in m.parameters())` 实测：
   0.1B preset（vocab 32000）109,529,856；tiny preset（vocab 1011）556,032。
 - 0.1B 训练数据（步数、token 数、耗时、峰值显存）记录在
   `configs/pretrain_0.1b.json` 的 `_measured` 字段。
+
+## 7. 未随仓库发布的开发期一次性脚本
+
+项目里有一些数字、诊断与对照来自**开发期的一次性脚本**：它们不随仓库发布，
+所以不能当作可复现的实验证据。这里集中登记它们的出处与性质，代码注释里统一
+指向本节，不再出现「未随仓库提供」这种无指向的悬空引用。
+
+| 位置 | 结论（历史测量） | 脚本 | 性质 |
+| --- | --- | --- | --- |
+| `src/serve.py` | 7.9M 模型推理：no_grad 32.0 ms / inference_mode 27.7 ms / `torch.compile` 2.66 ms（12.0×），首次编译约 17 s，盈亏平衡约 579 次调用 | 推理基准脚本 | 单机单次测量，未发布 |
+| `src/model/transformer.py` | bf16 下 `residual_dtype="fp32"` 与 `"compute"` 的差异 | 基准脚本 | 未发布 |
+| `src/model/transformer.py` | 目标未右移时损失降到 0.000001、复制率 100% 的诊断 | 一次性诊断脚本 | 未发布 |
+| `src/posttrain/sft.py` | Agent 格式 zero-shot/one-shot/two-shot 任务成功率 0/5，平均步数 6.4~8.0/8 | 格式诊断脚本 | 未发布 |
+| `src/posttrain/sft.py`、`src/agent/env.py` | 只用 2 步数据训练：3 步任务成功率 13.3%、4 步 0% | 难度扫描脚本 | 未发布 |
+| `src/audit/gates.py` | 评估集与训练集交集的 n-gram / hash 级复核（7.10% 逐字重复的索引级证据可复现） | overlap 检查脚本 | 未发布 |
+| `src/audit/gates.py` | 一致率恒为 1 时 α 跨度 0.8557；「错过众数但分布接近」α 反超 12 倍（0.9764 vs 0.0790） | 检出率假说探针脚本 | 未发布 |
+| `src/inference/spec_decode.py` | 深度 1 一致率 0.6549 / KL 0.1174，对照 0.2089 / 1.4865 | 训练与评测脚本 | 未发布 |
+
+引用这些数字时请带上「未随仓库发布、单机单次」的限定；它们用于解释设计取舍，
+不构成可复现的证据。可复现的结论一律由 `tests/` 与 `tools/` 下的代码守。
+

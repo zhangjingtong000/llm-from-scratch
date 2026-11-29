@@ -10,18 +10,19 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
-# 核心依赖与 requirements.txt 保持一致。
-# 这里只列**源码里真正 import** 的包；
-# 完整环境快照（含全部传递依赖）见 requirements-lock.txt。
+# 核心依赖与 requirements.txt 保持一致：给**区间**而不是死钉，
+# 否则半年后新环境会被一个具体版本卡死（例如 numpy 2.2.6 已不再提供
+# 某些平台的轮子）。`requirements-lock.txt` 保留逐包锁定的已验证组合，
+# 需要逐位复现环境时用它。
 dependencies = [
     # 写 `2.6.0` 而不是 `2.6.0+cu124`：后者是 PyTorch 官方索引上的
     # local version 标记，默认 PyPI 上不存在。CUDA 版本由索引地址决定：
     #   pip install -e . --extra-index-url https://download.pytorch.org/whl/cu124
-    "torch==2.6.0",
-    "numpy==2.2.6",
+    "torch>=2.6,<3",
+    "numpy>=2.2,<3",
     # Python 标准库 re 不支持 \p{L} 等 Unicode 属性转义，
     # 而 GPT-2 预分词正则需要它们。
-    "regex==2026.5.9",
+    "regex>=2026.5,<2027",
 ]
 
 # Windows 上官方 triton **没有发行版**，必须用第三方维护的 triton-windows，
@@ -65,10 +66,15 @@ Repository = "https://github.com/zhangjingtong000/llm-from-scratch"
 llm = "src.cli:main"
 
 [tool.setuptools]
-# 关键：把 src/ 作为**顶层包**暴露，使 `import model.transformer`
-# 与源码里 `sys.path.insert(parents[1])` 的扁平导入风格兼容。
-# 这份代码库全程用 `from model.transformer import Transformer`，
-# 若改成 `src.model.*` 则每条入口都要跟着改，风险大于收益。
+# 真实机制：`src/` 被安装成一个**叫 `src` 的顶层包**（`llm = src.cli:main`），
+# 所以 `pip install -e .` 之后能跑 `llm`，但**不能** `import model.transformer`。
+#
+# 源码内部用的是扁平导入（`from model.transformer import Transformer`），
+# 它要求 `sys.path` 里有 `src/`：`src/cli.py`、`tools/*.py`、`tests/*.py`
+# 都各自显式 `sys.path.insert(0, .../src)`。因此仓库内与安装后的 `llm`
+# 入口都能跑；要在这两者之外 import，得自己做同样的 insert。
+# 不改成 `src.model.*` 的原因：那样 40 个源码文件与全部测试的 import
+# 都要跟着改，风险大于收益。
 packages = [
     "src",
     "src.agent",
@@ -159,9 +165,9 @@ disallow_untyped_defs = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-# 不加 `--no-header`：conftest 用 `pytest_report_header` 打印「本次跳过了哪些
-# 测试文件」，`--no-header` 会把这段头部输出整个吞掉——跳过依然是静默的。
-# 末尾另有一份 `pytest_terminal_summary` 输出，两处兜底。
+# 不加 `--no-header`：以后若重新引入“可选目录缺失”的跳过逻辑，头部要能
+# 打印跳过清单（静默跳过与通过看起来一样，是本仓库反复讲的失效模式）。
+# 当前测试文件全部随仓库发布，不存在按目录跳过。
 addopts = "-q -p no:cacheprovider"
 filterwarnings = [
     "ignore::DeprecationWarning",

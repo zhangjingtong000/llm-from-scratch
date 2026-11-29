@@ -20,9 +20,9 @@ loss 训下来的人。运行期只依赖 `torch` / `numpy` / `regex`，不引 `
   推理服务 → 推测解码，每一环都有可执行入口。
 - **统一入口**：`llm` 提供 12 个子命令（`info` / `fetch` / `train` / `serve` / `sft` /
   `dpo` / `rlvr` / `grpo` / `audit` / `agent` / `scaling` / `records`）。
-- **可验证**：365 条 `pytest` 用例；`llm audit` 用 22 个注入算子报出 gate 的检出率与假警报率。
+- **可验证**：370 条 `pytest` 用例；`llm audit` 用 22 个注入算子报出 gate 的检出率与假警报率。
 - **真跑过**：单张 8GB RTX 4060 Laptop 上训完 0.1B（81.3M token），eval loss 5.93 → 3.63。
-- **规模**：`src/` 21,250 行 / 40 个 Python 文件，`tests/` 9,536 行 / 36 个文件（`wc -l` 口径）。
+- **规模**：`src/` 21,271 行 / 40 个 Python 文件，`tests/` 8,165 行 / 29 个文件（`wc -l` 口径）。
 
 ## 快速开始
 
@@ -30,16 +30,26 @@ loss 训下来的人。运行期只依赖 `torch` / `numpy` / `regex`，不引 `
 pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu124
 pip install -e .
 llm                                   # 列出 12 个子命令
-
 # data/ 不入库，仓库里没有 data/demo：先用自己的语料把它造出来
 python tools/prepare_corpus.py --input corpus.txt --out-dir data/demo --prefix train \
     --tokenizer data/demo/tokenizer.json --vocab-size 2048 --target-tokens 2000000 \
     --val-ratio 0.05 --val-prefix val
+
+# 训练侧的词表必须覆盖 tokenizer.json 的**实际**词表：
+# --vocab-size 2048 只是 BPE 的目标上限，短语料达不到它（具体值取决于语料，
+# 下面 tiny 实测列是 1,011）。写死 512 会让 embedding 小于数据里的最大
+# token id，第一步就 IndexError。
+VOCAB=$(python -c "import json; print(json.load(open('data/demo/tokenizer.json', encoding='utf-8'))['vocab_size'])")
+echo "tokenizer 实际词表 = $VOCAB"
 llm train --data-dir data/demo --preset tiny \
-    --vocab-size 512 --seq-len 64 --max-steps 2 --device cpu   # 两步 CPU 冒烟
+    --vocab-size "$VOCAB" --seq-len 64 --max-steps 2 --device cpu   # 两步 CPU 冒烟
 
 bash tools/train_min.sh               # 或者一条命令：造 200 万 token → 训 20 步 → eval
 ```
+
+核心依赖用上界区间（`torch>=2.6,<3`、`numpy>=2.2,<3`、`regex>=2026.5,<2027`），
+不写死版本；`requirements-lock.txt` 是发布时实测通过的精确组合，需要逐位复现环境时用它。
+上面的 `corpus.txt` 指你自己的语料文件（仓库不带语料），换成任意纯文本 / jsonl 即可。
 
 `data/demo` 不在仓库里：`data/` 整体被 `.gitignore` 忽略，`git ls-files` 里没有任何 `data/` 文件，
 所以凡是用到 `data/demo` 的示例都**先跑一次 `tools/prepare_corpus.py`**（`--input` 换成自己的纯文本 / jsonl）。
@@ -81,6 +91,11 @@ Triton 是可选依赖：Linux / macOS 用 `pip install triton==3.2.0`，Windows
 | 耗时 | 277.4 分钟 | 约 2 秒 |
 | 峰值显存 | 2,674 MB | 67 MB |
 | eval loss | 5.9321 → 3.6304 | 5.0240（ppl 152.02） |
+
+tiny 那一列的词表 **1,011** 是示例语料跑出的**实际**大小：`--vocab-size 2048`
+是 BPE 的目标上限，几百字的演示语料达不到它。训练时必须读 `tokenizer.json`
+里的实际值（上面的 `VOCAB=` 与 `tools/train_min.sh` 就是这么做的），
+把模型词表写死成 512 会小于数据里的 token id，直接崩。
 
 ![loss 曲线：tiny 模型跑 300 步的 train / eval loss](docs/loss_curve.png)
 
@@ -134,7 +149,7 @@ online softmax 只输出 `O` 与 `LSE`，反向按论文 Algorithm 4 在块内�
 │   └── paths.py                路径与特殊 token 的单一真相源
 ├── tools/                      prepare_corpus / eval / 画图脚本 / train_min.sh
 ├── configs/                    实际跑过的预训练配置（0.1B、MTP）
-├── tests/                      365 条用例
+├── tests/                      370 条用例
 ├── docs/                       架构图、loss 曲线、设计说明
 └── .github/workflows/ci.yml    CI：Python 3.11 与 3.13 各跑一遍
 ```

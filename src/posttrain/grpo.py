@@ -37,8 +37,7 @@ GRPO 用**组内相对奖励**取代绝对奖励，不需要 value network：
 
 ## 与三个参考实现的一致性
 
-逐项核对过 TRL / OpenRLHF / verl 的源码（见
-`reference/子代理_GRPO参考实现.md`）：
+逐项核对过 TRL / OpenRLHF / verl 的源码（核对记录未随仓库发布）：
 
   - advantage 组内标准化 —— 三者一致
   - **clipped 策略损失取 max 而不是 min**（dual-clip PPO 形式）
